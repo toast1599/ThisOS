@@ -12,8 +12,8 @@ use crate::root;
 
 /// The host tests of every `lib/*` crate, `thisos-abi`, `thisos-rt` and
 /// both arch crates, then the kernel's tests for `arch` in QEMU on `cpus`
-/// CPUs, a step each.
-pub fn steps(arch: Arch, cpus: u32) -> Result<Vec<Step>> {
+/// CPUs, a step each, under TCG even where KVM is usable if `tcg`.
+pub fn steps(arch: Arch, cpus: u32, tcg: bool) -> Result<Vec<Step>> {
     let mut steps = Vec::new();
     for manifest in libs()? {
         steps.push(Step::new(
@@ -25,15 +25,36 @@ pub fn steps(arch: Arch, cpus: u32) -> Result<Vec<Step>> {
             },
         ));
     }
-    steps.push(qemu_step(arch, cpus));
+    steps.push(qemu_step(arch, cpus, tcg));
     Ok(steps)
 }
 
-/// The kernel's tests for `arch` in QEMU on `cpus` CPUs, as a step.
-pub fn qemu_step(arch: Arch, cpus: u32) -> Step {
-    Step::new(Name::grouped("QEMU tests", arch.name()), move || {
-        qemu(arch, cpus)
-    })
+/// The kernel's tests for `arch` in QEMU on `cpus` CPUs, under TCG even
+/// where KVM is usable if `tcg`, as a step.
+pub fn qemu_step(arch: Arch, cpus: u32, tcg: bool) -> Step {
+    Step::new(
+        Name::grouped("QEMU tests", machine(arch, cpus, tcg)),
+        move || qemu(arch, cpus, tcg, &build::build_env(false, Kernel::Tests)?),
+    )
+}
+
+/// `x86_64, 4 CPUs, TCG`, as step names show a QEMU machine.
+pub fn machine(arch: Arch, cpus: u32, tcg: bool) -> String {
+    let s = if cpus == 1 { "" } else { "s" };
+    let tcg = if tcg { ", TCG" } else { "" };
+    format!("{}, {cpus} CPU{s}{tcg}", arch.name())
+}
+
+/// Builds the ramdisk and the kernel's tests for `arch` with `build` as
+/// their `THISOS_BUILD`, without running them.
+pub fn build_qemu(arch: Arch, build: &str) -> Result<()> {
+    arch.ramdisk(false)?;
+    exec(
+        cargo()
+            .env("THISOS_BUILD", build)
+            .args(["test", "-p", "thisos-kernel", "--no-run", "--target"])
+            .arg(arch.target()),
+    )
 }
 
 /// `lib/console` for `lib/console/Cargo.toml`, as step names show a crate.
@@ -45,8 +66,9 @@ pub fn crate_dir(manifest: &Path) -> String {
         .to_string()
 }
 
-/// Runs the kernel's tests for `arch` in QEMU on `cpus` CPUs.
-fn qemu(arch: Arch, cpus: u32) -> Result<()> {
+/// Runs the kernel's tests for `arch` in QEMU on `cpus` CPUs, under TCG
+/// if `tcg`, built with `build` as their `THISOS_BUILD`.
+pub fn qemu(arch: Arch, cpus: u32, tcg: bool, build: &str) -> Result<()> {
     // Set here rather than in .cargo/config.toml: cargo starts the runner in
     // kernel/, where the xtask alias's relative manifest path doesn't resolve.
     let xtask = std::env::current_exe().context("finding the xtask executable")?;
@@ -60,6 +82,9 @@ fn qemu(arch: Arch, cpus: u32) -> Result<()> {
         arch.target().to_uppercase().replace('-', "_")
     );
     let mut command = format!("{xtask} qemu-test --arch {} --cpus {cpus}", arch.name());
+    if tcg {
+        command.push_str(" --tcg");
+    }
     if let Some(ramdisk) = arch.ramdisk(false)? {
         let ramdisk = ramdisk.to_str().context("the ramdisk path isn't UTF-8")?;
         ensure!(
@@ -75,7 +100,7 @@ fn qemu(arch: Arch, cpus: u32) -> Result<()> {
             // laptop test image. It doesn't spare a rebuild when switching
             // between the two: the ID has the time to the minute, and the
             // kernel's option_env! recompiles whenever it changes.
-            .env("THISOS_BUILD", build::build_env(false, Kernel::Tests)?)
+            .env("THISOS_BUILD", build)
             .args(["test", "-p", "thisos-kernel", "--target", arch.target()]),
     )
 }

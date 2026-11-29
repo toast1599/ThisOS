@@ -767,18 +767,39 @@ pub fn is_blocked(id: u64) -> bool {
 /// thread and the logger's drainer on the boot CPU, and itself, and parked
 /// again, so that the next test starts with those alone. A reaper takes a
 /// thread off the dead ones before it frees it, so only its park says that
-/// it is done.
+/// it is done. Panics after 2 s, logging each CPU that isn't done first.
 #[cfg(test)]
 pub fn wait_for_exits() {
-    crate::testing::spin_until("the reapers to free every thread", || {
-        (0..cpu::count()).all(|cpu| {
-            let kept = if cpu == 0 { 3 } else { 1 };
-            let (threads, dead, reaper) = on(cpu, |scheduler| {
-                (scheduler.threads, scheduler.dead.len(), scheduler.reaper)
-            });
-            (threads, dead) == (kept, 0) && is_blocked(reaper)
-        })
-    });
+    const SECONDS: u64 = 2;
+    // A tick deadline, not testing::spin_until's spin count: each spin here
+    // takes every CPU's scheduler lock, and the spins that cover TCG would
+    // outlast the watchdog under KVM.
+    let deadline = crate::timer::ticks() + SECONDS * u64::from(crate::timer::HZ);
+    // The CPU's threads, those it keeps at rest, its dead ones and whether
+    // its reaper is parked, unless it is at rest.
+    let busy = |cpu| {
+        let kept = if cpu == 0 { 3 } else { 1 };
+        let (threads, dead, reaper) = on(cpu, |scheduler| {
+            (scheduler.threads, scheduler.dead.len(), scheduler.reaper)
+        });
+        let parked = is_blocked(reaper);
+        ((threads, dead) != (kept, 0) || !parked).then_some((threads, kept, dead, parked))
+    };
+    while (0..cpu::count()).any(|cpu| busy(cpu).is_some()) {
+        if crate::timer::ticks() >= deadline {
+            for cpu in 0..cpu::count() {
+                if let Some((threads, kept, dead, parked)) = busy(cpu) {
+                    let reaper = if parked { "parked" } else { "running" };
+                    log::error!(
+                        "CPU {cpu} has {threads} threads ({kept} at rest), \
+                         {dead} dead, its reaper {reaper}"
+                    );
+                }
+            }
+            panic!("the reapers didn't free every thread within {SECONDS} s");
+        }
+        spin_loop();
+    }
 }
 
 #[cfg(test)]

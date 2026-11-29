@@ -1409,7 +1409,7 @@ mod tests {
     }
 
     // User code that masked interrupts would never be preempted, and would
-    // keep the only CPU for good.
+    // keep its CPU for good.
     #[test_case]
     fn masking_interrupts_kills_the_thread() {
         let (end, code) = run(UserProgram::MaskInterrupts, |_, _| 0);

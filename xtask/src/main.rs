@@ -9,6 +9,7 @@ mod limine;
 mod lsblk;
 mod qemu;
 mod ramdisk;
+mod stress;
 mod test;
 
 use std::path::{Path, PathBuf};
@@ -98,6 +99,27 @@ enum Command {
         /// How many CPUs QEMU gives the machine; aarch64 runs on one.
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=64))]
         cpus: u32,
+        /// Use TCG even where KVM is usable.
+        #[arg(long)]
+        tcg: bool,
+    },
+    /// Run the x86_64 kernel tests in QEMU again and again, at each CPU
+    /// count in turn, until one fails.
+    Stress {
+        /// The CPU counts to cycle through.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_values_t = [2, 4, 18],
+            value_parser = clap::value_parser!(u32).range(1..=64)
+        )]
+        cpus: Vec<u32>,
+        /// How many times to run at each CPU count.
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
+        runs: u32,
+        /// Use TCG even where KVM is usable.
+        #[arg(long)]
+        tcg: bool,
     },
     /// Run locally everything CI runs.
     Ci,
@@ -122,6 +144,8 @@ enum Command {
         ramdisk: Option<PathBuf>,
         #[arg(long, default_value_t = 1)]
         cpus: u32,
+        #[arg(long)]
+        tcg: bool,
         elf: PathBuf,
     },
 }
@@ -153,10 +177,11 @@ fn main() -> ExitCode {
         arch,
         ramdisk,
         cpus,
+        tcg,
         elf,
     } = &cli.command
     {
-        return thisos_report::finish(&qemu::test(*arch, ramdisk.as_deref(), *cpus, elf));
+        return thisos_report::finish(&qemu::test(*arch, ramdisk.as_deref(), *cpus, *tcg, elf));
     }
     let mode = cli.output.map(|output| match output {
         Output::Interactive => Mode::Interactive,
@@ -206,10 +231,16 @@ fn run(command: Command) -> Result<()> {
             report::start("flash", names(flash::STEPS), &logs)?;
             flash::flash(release, tests.kernel(), device.as_deref())
         }
-        Command::Test { arch, cpus } => {
-            let steps = test::steps(arch, cpus)?;
+        Command::Test { arch, cpus, tcg } => {
+            let steps = test::steps(arch, cpus, tcg)?;
             let plan = steps.iter().map(|step| step.name.clone()).collect();
             report::start(&format!("test {}", arch.name()), plan, &logs)?;
+            report::all(steps)
+        }
+        Command::Stress { cpus, runs, tcg } => {
+            let steps = stress::steps(&cpus, runs, tcg)?;
+            let plan = steps.iter().map(|step| step.name.clone()).collect();
+            report::start("stress", plan, &logs)?;
             report::all(steps)
         }
         Command::Ci => {

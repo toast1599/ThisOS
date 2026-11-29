@@ -13,7 +13,7 @@ use thisos_hal::{Cpu, PANIC_TEST_FILE, Platform, Probe, TestEnd, Trap, TrapFrame
 use thisos_locks::Rank;
 
 use crate::Lock;
-use crate::{Arch, cpu, logger, panic, timer, user};
+use crate::{Arch, cpu, logger, panic, thread, timer, user};
 
 /// The tests and the index of the one running, or of none once all passed,
 /// for the panic handler's summary. `None` until the tests start.
@@ -150,6 +150,11 @@ pub fn run(tests: &'static [&'static dyn Test]) -> ! {
             Some(current) != last,
             "the test returned without the panic it expects"
         );
+        // Threads a test left on other CPUs would allocate, free and take
+        // locks during the next, whose counts of frames and heap assume
+        // the other CPUs idle. While this spins, a panic still names the
+        // test that left them.
+        thread::wait_for_exits();
     }
     // Before the log line, so that a panic in it doesn't blame the last test.
     *RUN.lock() = Some(Run {

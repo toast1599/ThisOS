@@ -45,7 +45,7 @@ pub fn run(arch: Arch, release: bool, gdb: bool, cpus: u32) -> Result<()> {
     let image = build::build(arch, release, Kernel::Main)?;
     report::step("QEMU", || {
         let vars = build::target_dir()?.join(format!("ovmf-vars{}.fd", arch.suffix()));
-        let mut qemu = qemu(arch, &image.path, &vars, cpus)?;
+        let mut qemu = qemu(arch, &image.path, &vars, cpus, false)?;
         if gdb {
             qemu.args(["-s", "-S"]);
         }
@@ -57,10 +57,11 @@ pub fn run(arch: Arch, release: bool, gdb: bool, cpus: u32) -> Result<()> {
 /// loader's ramdisk, as cargo's runner, and fails unless the kernel reports
 /// success before the timeout. A kernel test runs one panic-expecting test
 /// per boot, so while the kernel reports another to run, this boots it
-/// again with a copy of the ramdisk that names the next.
-pub fn test(arch: Arch, ramdisk: Option<&Path>, cpus: u32, elf: &Path) -> Result<()> {
+/// again with a copy of the ramdisk that names the next. `tcg` uses TCG
+/// even where KVM is usable.
+pub fn test(arch: Arch, ramdisk: Option<&Path>, cpus: u32, tcg: bool, elf: &Path) -> Result<()> {
     boot_all(elf, |panic_test| {
-        boot_test(arch, ramdisk, cpus, elf, panic_test)
+        boot_test(arch, ramdisk, cpus, tcg, elf, panic_test)
     })
 }
 
@@ -91,6 +92,7 @@ fn boot_test(
     arch: Arch,
     ramdisk: Option<&Path>,
     cpus: u32,
+    tcg: bool,
     elf: &Path,
     panic_test: u32,
 ) -> Result<bool> {
@@ -119,7 +121,7 @@ fn boot_test(
     let image = with_extension(elf, "img");
     arch.write_image(elf, ramdisk.as_deref(), None, &image)?;
 
-    let mut qemu = qemu(arch, &image, &with_extension(elf, "vars.fd"), cpus)?;
+    let mut qemu = qemu(arch, &image, &with_extension(elf, "vars.fd"), cpus, tcg)?;
     qemu.args(["-display", "none"]);
     match arch {
         Arch::X86_64 => qemu.args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]),
@@ -161,9 +163,10 @@ fn boot_test(
 }
 
 /// A QEMU command that boots `image` under OVMF on `cpus` CPUs, with
-/// serial on standard output. The firmware writes its variables, so each
-/// boot starts from a fresh copy at `vars`.
-fn qemu(arch: Arch, image: &Path, vars: &Path, cpus: u32) -> Result<Command> {
+/// serial on standard output, under KVM where it is usable unless `tcg`.
+/// The firmware writes its variables, so each boot starts from a fresh copy
+/// at `vars`.
+fn qemu(arch: Arch, image: &Path, vars: &Path, cpus: u32, tcg: bool) -> Result<Command> {
     ensure!(
         cpus == 1 || arch == Arch::X86_64,
         "{} runs on one CPU (ADR 0006)",
@@ -184,7 +187,7 @@ fn qemu(arch: Arch, image: &Path, vars: &Path, cpus: u32) -> Result<Command> {
         Arch::X86_64 => {
             let mut qemu = Command::new("qemu-system-x86_64");
             qemu.args(["-machine", "q35"]);
-            if kvm_usable() {
+            if !tcg && kvm_usable() {
                 qemu.args(["-accel", "kvm", "-cpu", "host"]);
             } else {
                 // The kernel needs x2APIC, SMEP and SMAP, and uses UMIP where
