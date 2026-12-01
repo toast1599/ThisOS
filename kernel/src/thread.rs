@@ -555,7 +555,9 @@ impl Scheduler {
             return self.idle.is_none();
         }
         // The leaving thread too, which another CPU can unpark between its
-        // switch and the next thread's arrival.
+        // switch and the next thread's arrival. That needs no wake
+        // interrupt: `arrived` readies it, and an idle thread that arrives
+        // checks the ready queue before it sleeps.
         let thread = self
             .running
             .iter_mut()
@@ -759,14 +761,25 @@ fn idle(from: Context) -> ! {
     run_idle()
 }
 
-/// What an idle thread runs. It sleeps until the next interrupt, whose
-/// tick or wake switches to a ready thread if there is one. It takes no
-/// lock, since no tick puts it back in the ready queue to release one.
+/// What an idle thread runs. It switches to a ready thread if there is one,
+/// and otherwise sleeps until the next interrupt. It checks with interrupts
+/// off, which the sleep turns on as it starts, so a wake interrupt sent in
+/// between still ends the sleep. Threads readied with no wake interrupt,
+/// one unparked as it switched out and the reaper that `arrived` unparks,
+/// are in the queue by the time the idle thread checks. It takes the
+/// scheduler's lock only with interrupts off, since no tick puts it back in
+/// the ready queue to release one.
 fn run_idle() -> ! {
     Arch::enable_interrupts();
     loop {
-        cpu::set_state(State::Idle);
-        Arch::wait_for_interrupt();
+        Arch::without_interrupts(|| {
+            cpu::set_state(State::Idle);
+            if with(|scheduler| scheduler.ready.is_empty()) {
+                Arch::wait_for_interrupt();
+            } else {
+                switch(Place::Ready);
+            }
+        });
     }
 }
 
@@ -1238,6 +1251,63 @@ mod tests {
             WAKES[1].load(Ordering::Relaxed) > wakes
         });
         wait_for_exits();
+    }
+
+    // CPU 0 unparks the thread on CPU 1 as soon as it says it will park, so
+    // the unpark often lands while the thread is still switching out, which
+    // sends no wake interrupt. CPU 1 then has to find the thread ready
+    // before it sleeps, or it sleeps until its next tick, up to 10 ms on.
+    #[test_case]
+    fn an_unpark_as_a_thread_parks_wakes_its_cpu_at_once() {
+        const ROUNDS: u64 = 500;
+        static ID: AtomicU64 = AtomicU64::new(u64::MAX);
+        static PARKING: AtomicU64 = AtomicU64::new(0);
+        static GO: AtomicU64 = AtomicU64::new(0);
+        static WOKEN: AtomicU64 = AtomicU64::new(0);
+        if !testing::several_cpus() {
+            return;
+        }
+        let Some(hz) = <Arch as thisos_locks::Platform>::counter_hz() else {
+            log::info!("the counter's rate is unknown, so there are no times to check");
+            return;
+        };
+        for round in [&PARKING, &GO, &WOKEN] {
+            round.store(0, Ordering::Relaxed);
+        }
+        spawn_on(1, || {
+            ID.store(super::id(), Ordering::Relaxed);
+            for round in 1..=ROUNDS {
+                PARKING.store(round, Ordering::Release);
+                while GO.load(Ordering::Acquire) < round {
+                    park();
+                }
+                WOKEN.store(round, Ordering::Release);
+            }
+        });
+        let (mut slow, mut worst) = (0, 0);
+        for round in 1..=ROUNDS {
+            spin_until("the thread on CPU 1 to say it parks", || {
+                PARKING.load(Ordering::Acquire) == round
+            });
+            let started = <Arch as thisos_locks::Platform>::counter();
+            GO.store(round, Ordering::Release);
+            unpark(ID.load(Ordering::Relaxed));
+            spin_until("the thread on CPU 1 to wake", || {
+                WOKEN.load(Ordering::Acquire) == round
+            });
+            let took = <Arch as thisos_locks::Platform>::counter().wrapping_sub(started);
+            if took > hz / 200 {
+                slow += 1;
+            }
+            worst = worst.max(took);
+        }
+        wait_for_exits();
+        assert_eq!(
+            slow,
+            0,
+            "{slow} of {ROUNDS} wakes took over 5 ms, the longest {} us",
+            worst * 1_000_000 / hz
+        );
     }
 
     // The first run grows CPU 1's queues, which may grow the heap, so only
