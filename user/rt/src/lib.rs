@@ -235,12 +235,26 @@ impl Handle<Process> {
 
     /// Starts the process with one thread at `ip`, with stack pointer `sp`,
     /// and moves `handle`, which needs [`Rights::TRANSFER`], into it, where
-    /// the thread gets it as its argument. Needs [`Rights::WRITE`] here. On
-    /// failure nothing starts, and the handle comes back.
-    pub fn start<T>(&self, ip: u64, sp: u64, handle: Handle<T>) -> Result<(), (Error, Handle<T>)> {
+    /// the thread gets it as its argument. The thread runs on the CPU with
+    /// index `cpu`, which fails with [`Error::OutOfRange`] unless that CPU
+    /// is running, or with `None` on the CPU with the fewest threads. Needs
+    /// [`Rights::WRITE`] here. On failure nothing starts, and the handle
+    /// comes back.
+    pub fn start<T>(
+        &self,
+        ip: u64,
+        sp: u64,
+        handle: Handle<T>,
+        cpu: Option<usize>,
+    ) -> Result<(), (Error, Handle<T>)> {
+        // u64::MAX stands for None. No CPU has an index near it, so a huge
+        // one still fails as out of range rather than meaning None.
+        let cpu = cpu.map_or(u64::MAX, |cpu| {
+            u64::try_from(cpu).map_or(u64::MAX - 1, |cpu| cpu.min(u64::MAX - 1))
+        });
         match syscall(
             Syscall::ProcessStart,
-            [u64::from(self.value), ip, sp, u64::from(handle.value)],
+            [u64::from(self.value), ip, sp, u64::from(handle.value), cpu],
         ) {
             Ok(_) => {
                 // It moved to the process, so it no longer closes here.

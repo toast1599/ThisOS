@@ -23,7 +23,7 @@ use crate::memory::{Mapping, MemoryObject};
 use crate::paging::Space;
 use crate::process::{End, Object, PROCESS_RIGHTS, Process};
 use crate::wait::Waitable;
-use crate::{Arch, frames, logger, paging, thread, wait};
+use crate::{Arch, cpu, frames, logger, paging, thread, wait};
 
 /// The size of a program's stack, which ends where user space does.
 const STACK_SIZE: u64 = 64 << 10;
@@ -138,27 +138,29 @@ pub fn start_init() {
 
 /// Starts the executable in `file` as a user-space loader starts one: its
 /// one handle is the receiving end of a channel whose other end is closed,
-/// where one message waits, with a handle to the process itself with
+/// where one message waits: its bytes are the number of CPUs running, a
+/// little-endian `u64`, and it carries a handle to the process itself with
 /// [`PROCESS_RIGHTS`] and one to `ramdisk` with [`RAMDISK_RIGHTS`]. The
 /// message is queued before the thread starts, so the program's first
 /// receive needn't wait, even when its thread runs on another CPU at once.
 fn start_with_ramdisk(file: &[u8], ramdisk: Arc<MemoryObject>) -> Result<Arc<Process>, LoadError> {
     let (ours, theirs) = channel::create().map_err(LoadError::Start)?;
+    let mut bytes = Vec::new();
     let mut handles = Vec::new();
+    bytes
+        .try_reserve_exact(8)
+        .map_err(|_| LoadError::NoMemory)?;
     handles
         .try_reserve_exact(2)
         .map_err(|_| LoadError::NoMemory)?;
+    let cpus = u64::try_from(cpu::count()).unwrap_or(u64::MAX);
+    bytes.extend_from_slice(&cpus.to_le_bytes());
     let program = load(file)?;
     let process = Process::new(program.space).map_err(LoadError::Start)?;
     handles.push((Object::Process(Arc::clone(&process)), PROCESS_RIGHTS));
     handles.push((Object::Memory(ramdisk), RAMDISK_RIGHTS));
-    ours.send(|| {
-        Ok(Message {
-            bytes: Vec::new(),
-            handles,
-        })
-    })
-    .map_err(LoadError::Start)?;
+    ours.send(|| Ok(Message { bytes, handles }))
+        .map_err(LoadError::Start)?;
     start_thread(&process, program.entry, program.stack_top, theirs)?;
     Ok(process)
 }
@@ -213,7 +215,7 @@ fn start_thread(
 ) -> Result<(), LoadError> {
     let endpoint = Arc::try_new(endpoint).map_err(|_| LoadError::NoMemory)?;
     process
-        .start(entry, stack_top, || {
+        .start(entry, stack_top, None, || {
             Ok((Object::Channel(endpoint), ENDPOINT_RIGHTS))
         })
         .map_err(LoadError::Start)
@@ -393,7 +395,7 @@ fn syscall(number: u64, args: [u64; 6], big: &mut Big) -> Result<u64, Failure> {
         Syscall::ProcessCreate => process_create(),
         Syscall::MapInto => target(args[0], Rights::WRITE)?
             .map_into(|space| map(space, args[1], args[2], args[3], args[4], args[5])),
-        Syscall::ProcessStart => process_start(args[0], args[1], args[2], args[3]),
+        Syscall::ProcessStart => process_start(args[0], args[1], args[2], args[3], args[4]),
         Syscall::ProcessEnd => target(args[0], Rights::READ)?.exit_status(),
         Syscall::MemoryRead => memory_read(args[0], args[1], args[2], args[3]),
         Syscall::MemoryWrite => memory_write(args[0], args[1], args[2], args[3]),
@@ -530,14 +532,25 @@ fn process_create() -> Result<u64, Error> {
         .map(u64::from)
 }
 
-/// Starts the process `target_arg` names at `ip` with stack pointer `sp`,
-/// moving the caller's handle `start_arg` into it, as the process-start
-/// syscall does.
-fn process_start(target_arg: u64, ip: u64, sp: u64, start_arg: u64) -> Result<u64, Error> {
+/// Starts the process `target_arg` names at `ip` with stack pointer `sp`
+/// on the CPU `cpu_arg` names, moving the caller's handle `start_arg` into
+/// it, as the process-start syscall does.
+fn process_start(
+    target_arg: u64,
+    ip: u64,
+    sp: u64,
+    start_arg: u64,
+    cpu_arg: u64,
+) -> Result<u64, Error> {
     let target = target(target_arg, Rights::WRITE)?;
     let start = handle(start_arg)?;
+    let cpu = match cpu_arg {
+        u64::MAX => None,
+        // An index past usize is past every CPU.
+        index => Some(usize::try_from(index).map_err(|_| Error::OutOfRange)?),
+    };
     let caller = process();
-    target.start(ip, sp, || {
+    target.start(ip, sp, cpu, || {
         let mut taken = caller.take(&[start], |_, rights| {
             if rights.contains(Rights::TRANSFER) {
                 Ok(())
@@ -889,6 +902,7 @@ impl fmt::Display for Escaped<'_> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
     use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;
@@ -899,7 +913,6 @@ mod tests {
     use thisos_hal::{Access, Cpu, UserProgram};
 
     use super::*;
-    use crate::cpu;
     use crate::testing::{self, spin_until};
 
     /// The records of the last write syscall, joined by newlines, which it
@@ -1089,9 +1102,20 @@ mod tests {
     fn init_starts_its_programs_and_reports_their_ends() {
         take_written();
         assert_eq!(run_program("init"), End::Exited(0));
+        let cpus = cpu::count();
         assert_eq!(
             take_written(),
-            "init: hello exited with status 0x5, fault was killed, ping and pong exited with status 0x0"
+            if cpus == 1 {
+                String::from(
+                    "init: 1 hello exited with its line's length, fault was killed, \
+                     1 pair of ping and pong exited with status 0x0",
+                )
+            } else {
+                format!(
+                    "init: {cpus} hellos exited with their lines' lengths, fault was killed, \
+                     {cpus} pairs of ping and pong exited with status 0x0"
+                )
+            }
         );
     }
 
@@ -1170,9 +1194,10 @@ mod tests {
         let (creator, to_creator) = channel::pair();
         let (pong, to_pong) = channel::pair();
         let handles = vec![(Object::Channel(Arc::new(to_pong)), ENDPOINT_RIGHTS)];
+        // The byte asks for every case, the null syscall's first.
         let sent = creator.send(|| {
             Ok(Message {
-                bytes: Vec::new(),
+                bytes: vec![0],
                 handles,
             })
         });

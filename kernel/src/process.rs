@@ -111,21 +111,23 @@ impl Process {
     }
 
     /// Starts the process with one thread at `ip`, with stack pointer `sp`,
-    /// and moves the handle `take` hands over into its table, whose value
-    /// the thread gets as its argument. `take` runs last, once nothing else
-    /// can fail, so a handle it takes from another table never has to go
-    /// back. Fails with [`Error::Started`] if the process has started
-    /// already, [`Error::BadAddress`] unless `ip` is in user space and `sp`
-    /// in it or at its end, [`Error::NoMemory`], or with what `take` fails
-    /// with.
+    /// on `cpu` as [`thread::new_user`] places it, and moves the handle
+    /// `take` hands over into its table, whose value the thread gets as its
+    /// argument. `take` runs last, once nothing else can fail, so a handle
+    /// it takes from another table never has to go back. Fails with
+    /// [`Error::Started`] if the process has started already,
+    /// [`Error::BadAddress`] unless `ip` is in user space and `sp` in it or
+    /// at its end, [`Error::OutOfRange`] if `cpu` isn't running,
+    /// [`Error::NoMemory`], or with what `take` fails with.
     pub fn start(
         self: &Arc<Self>,
         ip: u64,
         sp: u64,
+        cpu: Option<usize>,
         take: impl FnOnce() -> Result<(Object, Rights), Error>,
     ) -> Result<(), Error> {
         let mut life = self.life.lock();
-        let thread = self.new_thread(&life, ip, sp)?;
+        let thread = self.new_thread(&life, ip, sp, cpu)?;
         // Only start puts handles in the table of a process that hasn't
         // started, and the life lock keeps out another start, so the room
         // stays reserved, and take's lock on its table needn't nest in this
@@ -149,7 +151,7 @@ impl Process {
     #[cfg(test)]
     pub fn start_with(self: &Arc<Self>, ip: u64, sp: u64, arg: u64) {
         let mut life = self.life.lock();
-        match self.new_thread(&life, ip, sp) {
+        match self.new_thread(&life, ip, sp, None) {
             Ok(thread) => thread.start(arg),
             Err(e) => panic!("starting the process failed: {e:?}"),
         }
@@ -162,6 +164,7 @@ impl Process {
         life: &Life,
         ip: u64,
         sp: u64,
+        cpu: Option<usize>,
     ) -> Result<thread::Unstarted, Error> {
         if life.started {
             return Err(Error::Started);
@@ -173,7 +176,7 @@ impl Process {
         if !user.contains(&ip) || !(user.start..=user.end).contains(&sp) {
             return Err(Error::BadAddress);
         }
-        thread::new_user(Arc::clone(self), Arc::clone(space), ip, sp)
+        thread::new_user(Arc::clone(self), Arc::clone(space), ip, sp, cpu)
     }
 
     /// The exit status of the process, once it has [`Signals::ENDED`].

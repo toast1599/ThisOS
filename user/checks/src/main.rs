@@ -176,24 +176,34 @@ fn building_a_process() {
 fn starting_a_process() {
     let (process, _code) = process_with(EXIT_WITH_ARG);
     let (end, _) = channel();
-    let (e, end) = process.start(0, USER_SPACE_END, end).unwrap_err();
+    let (e, end) = process.start(0, USER_SPACE_END, end, None).unwrap_err();
     assert_eq!(e, Error::BadAddress, "an entry outside user space");
-    let (e, end) = process.start(CODE, USER_SPACE_END + 1, end).unwrap_err();
+    let (e, end) = process
+        .start(CODE, USER_SPACE_END + 1, end, None)
+        .unwrap_err();
     assert_eq!(e, Error::BadAddress, "a stack outside user space");
     let mut end = end;
     ok(end.restrict(Rights::READ | Rights::WRITE));
-    let (e, end) = process.start(CODE, USER_SPACE_END, end).unwrap_err();
+    let (e, end) = process.start(CODE, USER_SPACE_END, end, None).unwrap_err();
     assert_eq!(e, Error::AccessDenied, "a start handle without transfer");
     // It came back, and is still this process's.
     drop(end);
     let reader = ok(process.duplicate(Rights::READ));
     let (end, _) = channel();
-    let (e, end) = reader.start(CODE, USER_SPACE_END, end).unwrap_err();
+    let (e, end) = reader.start(CODE, USER_SPACE_END, end, None).unwrap_err();
     assert_eq!(e, Error::AccessDenied, "a process handle without write");
+    let (e, end) = process
+        .start(CODE, USER_SPACE_END, end, Some(1 << 20))
+        .unwrap_err();
+    assert_eq!(e, Error::OutOfRange, "a CPU that isn't running");
 
-    ok(process.start(CODE, USER_SPACE_END, end).map_err(|(e, _)| e));
+    ok(process
+        .start(CODE, USER_SPACE_END, end, None)
+        .map_err(|(e, _)| e));
     let (another, _) = channel();
-    let (e, _) = process.start(CODE, USER_SPACE_END, another).unwrap_err();
+    let (e, _) = process
+        .start(CODE, USER_SPACE_END, another, None)
+        .unwrap_err();
     assert_eq!(e, Error::Started);
     let other = memory(4096);
     assert_eq!(
@@ -211,7 +221,9 @@ fn starting_a_process() {
 fn process_ends() {
     let (process, _code) = process_with(INVALID);
     let (end, _) = channel();
-    ok(process.start(CODE, USER_SPACE_END, end).map_err(|(e, _)| e));
+    ok(process
+        .start(CODE, USER_SPACE_END, end, None)
+        .map_err(|(e, _)| e));
     let writer = ok(process.duplicate(Rights::WRITE));
     assert_eq!(writer.exit_status(), Err(Error::AccessDenied));
     assert_eq!(writer.wait(Signals::ENDED, None), Err(Error::AccessDenied));

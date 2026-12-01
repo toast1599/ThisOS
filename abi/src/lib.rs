@@ -203,11 +203,15 @@ numbered! {
         /// space; the stack pointer may be at its end. The handle in its fourth
         /// argument, which needs [`Rights::TRANSFER`], moves into the new
         /// process's table with its rights, and the thread gets that handle in
-        /// its first argument register. Fails with [`Error::BadHandle`],
+        /// its first argument register. The thread runs for life on the CPU
+        /// whose index is in its fifth argument, or, for `u64::MAX`, on the
+        /// CPU with the fewest threads. Fails with [`Error::BadHandle`],
         /// [`Error::WrongType`] if the first isn't a process,
-        /// [`Error::AccessDenied`], [`Error::BadAddress`], [`Error::Started`]
-        /// if the process has started already, [`Error::NoHandles`] or
-        /// [`Error::NoMemory`], and then starts nothing and moves no handle.
+        /// [`Error::AccessDenied`], [`Error::BadAddress`],
+        /// [`Error::OutOfRange`] for an index of a CPU that isn't running,
+        /// [`Error::Started`] if the process has started already,
+        /// [`Error::NoHandles`] or [`Error::NoMemory`], and then starts
+        /// nothing and moves no handle.
         ProcessStart = 14,
         /// The exit status of the process of the handle in its first argument,
         /// which needs [`Rights::READ`], once it has [`Signals::ENDED`]. Fails

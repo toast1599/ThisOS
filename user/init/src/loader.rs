@@ -43,13 +43,14 @@ impl From<thisos_rt::Error> for Error {
     }
 }
 
-/// Starts the program `name` from `ramdisk` in a new process, with `handle`
-/// as its one handle, and returns the process. The handle is gone either
-/// way.
+/// Starts the program `name` from `ramdisk` in a new process on `cpu`, as
+/// `Handle::<Process>::start` places it, with `handle` as its one handle,
+/// and returns the process. The handle is gone either way.
 pub fn start<T>(
     ramdisk: &Handle<Memory>,
     name: &str,
     handle: Handle<T>,
+    cpu: Option<usize>,
 ) -> Result<Handle<Process>, Error> {
     let file = read(ramdisk, name)?;
     let elf = Elf::new(&file, thisos_rt::ELF_MACHINE).map_err(Error::Elf)?;
@@ -79,7 +80,7 @@ pub fn start<T>(
         Rights::READ | Rights::WRITE,
     )?;
     process
-        .start(elf.entry(), USER_SPACE_END, handle)
+        .start(elf.entry(), USER_SPACE_END, handle, cpu)
         .map_err(|(e, _)| e)?;
     Ok(process)
 }

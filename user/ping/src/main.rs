@@ -1,11 +1,12 @@
 //! Times round trips to `pong` and sends the results to its creator.
 //!
 //! Its creator sends it one message carrying its endpoint of a channel to
-//! `pong`. It times a near-empty syscall, then round trips of several sizes,
-//! the last carrying a handle, and closes the channel, which ends `pong`. The
-//! results go to the creator as little-endian `u64`s: the cycle counter's
-//! frequency in Hz, or 0 where it isn't known; the syscall's min, median and
-//! max in cycles; and for each round trip its bytes, its handles, and its min,
+//! `pong`, and one byte. For 0 it times a near-empty syscall, then round
+//! trips of several sizes, the last carrying a handle; for 1 only a 16-byte
+//! round trip. Then it closes the channel, which ends `pong`. The results go
+//! to the creator as little-endian `u64`s: the cycle counter's frequency in
+//! Hz, or 0 where it isn't known; for 0 the syscall's min, median and max
+//! in cycles; and for each round trip its bytes, its handles, and its min,
 //! median and max.
 
 #![no_std]
@@ -33,20 +34,23 @@ const TRIPS: [(usize, usize); 5] = [(16, 0), (1 << 10, 0), (4 << 10, 0), (64 << 
 
 #[expect(clippy::needless_pass_by_value, reason = "entry! fixes the signature")]
 fn main(creator: Handle<Channel>) -> u64 {
-    let pong = receive_pong(&creator);
+    let (pong, every_case) = receive_pong(&creator);
+    let trips = if every_case { &TRIPS[..] } else { &TRIPS[..1] };
 
     let mut results = Vec::new();
     results.push(thisos_rt::cycles_hz().unwrap_or(0));
-    results.extend(time(|| {
-        let started = cycles();
-        thisos_rt::null_syscall();
-        cycles().wrapping_sub(started)
-    }));
+    if every_case {
+        results.extend(time(|| {
+            let started = cycles();
+            thisos_rt::null_syscall();
+            cycles().wrapping_sub(started)
+        }));
+    }
 
     let sent = vec![0x5a; MAX_MESSAGE_BYTES];
     let mut received = vec![0; MAX_MESSAGE_BYTES];
     let mut carried = Vec::new();
-    for (len, count) in TRIPS {
+    for &(len, count) in trips {
         // A memory object, the cheapest object to make, stands for any
         // handle a message carries.
         while carried.len() < count {
@@ -72,19 +76,25 @@ fn main(creator: Handle<Channel>) -> u64 {
 }
 
 /// Receives the creator's one message, and returns the endpoint it
-/// carries.
-fn receive_pong(creator: &Handle<Channel>) -> Handle<Channel> {
+/// carries and whether its byte asks for every case.
+fn receive_pong(creator: &Handle<Channel>) -> (Handle<Channel>, bool) {
     if let Err(e) = creator.wait(Signals::READABLE | Signals::PEER_CLOSED, None) {
         panic!("waiting for the endpoint to pong failed: {e:?}");
     }
-    let handles = match creator.receive(&mut Vec::new()) {
+    let mut bytes = Vec::new();
+    let handles = match creator.receive(&mut bytes) {
         Ok(handles) => handles,
         Err(e) => panic!("receiving the endpoint to pong failed: {e:?}"),
     };
     let Ok([pong]) = <[_; 1]>::try_from(handles) else {
         panic!("the creator's message didn't carry one handle");
     };
-    pong.cast()
+    let every_case = match bytes[..] {
+        [0] => true,
+        [1] => false,
+        _ => panic!("the creator's message has bytes {bytes:?}, not 0 or 1"),
+    };
+    (pong.cast(), every_case)
 }
 
 /// Sends `bytes` and `handles` to pong and receives them back into

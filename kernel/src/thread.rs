@@ -308,17 +308,25 @@ fn spawn_in(
 }
 
 /// A thread of `process` that will run user code at `ip` in `space`, with
-/// stack pointer `sp`, once [`Unstarted::start`] gives its argument, on the
-/// CPU with the fewest threads. It ends through `user::trap`. Fails with
-/// [`Error::NoMemory`] if kernel space, the frames or the heap run short.
+/// stack pointer `sp`, once [`Unstarted::start`] gives its argument, on CPU
+/// `cpu`, or with `None` on the CPU with the fewest threads. It ends
+/// through `user::trap`. Fails with [`Error::OutOfRange`] if `cpu` isn't
+/// running, and with [`Error::NoMemory`] if kernel space, the frames or the
+/// heap run short.
 pub fn new_user(
     process: Arc<Process>,
     space: Arc<paging::Space>,
     ip: u64,
     sp: u64,
+    cpu: Option<usize>,
 ) -> Result<Unstarted, Error> {
+    let cpu = match cpu {
+        Some(cpu) if cpu < cpu::count() => cpu,
+        Some(_) => return Err(Error::OutOfRange),
+        None => least_loaded(),
+    };
     let entry = Entry::User { ip, sp, arg: 0 };
-    new_thread(least_loaded(), Some(space), Some(process), entry)
+    new_thread(cpu, Some(space), Some(process), entry)
 }
 
 /// The CPU with the fewest threads, the lowest of those that tie. Another
@@ -1104,7 +1112,7 @@ mod tests {
         };
         let threads: Vec<_> = (1..cpu::count())
             .map(
-                |_| match new_user(Arc::clone(&process), Arc::clone(&space), 0, 0) {
+                |_| match new_user(Arc::clone(&process), Arc::clone(&space), 0, 0, None) {
                     Ok(thread) => thread,
                     Err(e) => panic!("making a user thread failed: {e:?}"),
                 },
@@ -1112,6 +1120,29 @@ mod tests {
             .collect();
         let cpus: Vec<_> = threads.iter().filter_map(Unstarted::cpu).collect();
         assert_eq!(cpus, (1..cpu::count()).collect::<Vec<_>>());
+    }
+
+    // Placement ignores load: the boot CPU, which has the most threads,
+    // takes a user thread it is given, and so does every other.
+    #[test_case]
+    fn a_user_thread_goes_to_the_cpu_it_is_given() {
+        let Some(space) = paging::new_space() else {
+            panic!("no free frame for a space");
+        };
+        let space = Arc::new(space);
+        let Ok(process) = Process::new(Arc::clone(&space)) else {
+            panic!("no memory for a process");
+        };
+        let new = |cpu| new_user(Arc::clone(&process), Arc::clone(&space), 0, 0, Some(cpu));
+        let threads: Vec<_> = (0..cpu::count())
+            .map(|cpu| match new(cpu) {
+                Ok(thread) => thread,
+                Err(e) => panic!("making a user thread on CPU {cpu} failed: {e:?}"),
+            })
+            .collect();
+        let cpus: Vec<_> = threads.iter().filter_map(Unstarted::cpu).collect();
+        assert_eq!(cpus, (0..cpu::count()).collect::<Vec<_>>());
+        assert!(matches!(new(cpu::count()), Err(Error::OutOfRange)));
     }
 
     // CPU 1 runs only its reaper, which is parked, so it idles until the
