@@ -1,7 +1,7 @@
-//! Checks the process-building, memory-copy, receive and wait syscalls from
-//! Rust: what they do, and how they fail. A kernel test runs it as the
-//! kernel runs init, and a check that fails panics, which exits with status
-//! 101 after logging where. A normal boot never runs it.
+//! Checks the process-building, memory-copy, send, receive and wait
+//! syscalls from Rust: what they do, and how they fail. A kernel test runs
+//! it as the kernel runs init, and a check that fails panics, which exits
+//! with status 101 after logging where. A normal boot never runs it.
 
 #![no_std]
 #![no_main]
@@ -54,6 +54,7 @@ fn main(kernel: Handle<Channel>) -> u64 {
     process_ends();
     waits_ask_for_signals_their_objects_have();
     short_receives_give_the_message_size();
+    no_send_closes_a_cycle_of_endpoints();
     0
 }
 
@@ -289,4 +290,30 @@ fn short_receives_give_the_message_size() {
     let handles = ok(second.receive(&mut bytes));
     assert_eq!(&bytes, b"hello", "the message after a short receive");
     assert_eq!(handles.len(), 1, "its handles");
+}
+
+/// An endpoint at which an endpoint waits can't be sent until that one is
+/// received, so no two endpoints end up queued at each other with nothing
+/// left to free them. Other handles waiting don't count.
+fn no_send_closes_a_cycle_of_endpoints() {
+    let (a, to_a) = channel();
+    let (b, to_b) = channel();
+    ok(to_a.send(b"", vec![b.into_unknown()]).map_err(|(e, _)| e));
+    let Err((e, mut back)) = to_b.send(b"", vec![a.into_unknown()]) else {
+        panic!("sent an endpoint while an endpoint waited at it");
+    };
+    assert_eq!(e, Error::Cycle, "an endpoint with an endpoint waiting");
+    let Some(a) = back.pop() else {
+        panic!("the refused handle didn't come back");
+    };
+    let a: Handle<Channel> = a.cast();
+    let mut bytes = Vec::new();
+    let waiting = ok(a.receive(&mut bytes));
+    assert_eq!(waiting.len(), 1, "the endpoint that waited");
+    ok(to_b.send(b"", vec![a.into_unknown()]).map_err(|(e, _)| e));
+    let (c, to_c) = channel();
+    ok(to_c
+        .send(b"", vec![memory(4096).into_unknown()])
+        .map_err(|(e, _)| e));
+    ok(to_b.send(b"", vec![c.into_unknown()]).map_err(|(e, _)| e));
 }

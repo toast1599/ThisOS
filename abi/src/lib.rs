@@ -146,7 +146,8 @@ numbered! {
         /// [`Error::BadHandle`], also for a handle named twice,
         /// [`Error::WrongType`], [`Error::AccessDenied`], [`Error::TooLong`],
         /// [`Error::BadAddress`], with [`Error::Cycle`] if the message carries
-        /// either endpoint of the channel, with [`Error::PeerClosed`], with
+        /// either endpoint of the channel or an endpoint at which a message
+        /// carrying an endpoint waits, with [`Error::PeerClosed`], with
         /// [`Error::ShouldWait`] if [`MAX_QUEUED`] messages wait at the other
         /// endpoint already, or with [`Error::NoMemory`], and then sends
         /// nothing and moves no handle.
@@ -297,7 +298,9 @@ numbered! {
         PeerClosed = 15,
         /// A buffer is too small for what the syscall would write there.
         BufferTooSmall = 16,
-        /// A message carries an endpoint of the channel it is sent on.
+        /// A message carries an endpoint of the channel it is sent on, or
+        /// one at which a message carrying an endpoint waits; either could
+        /// queue endpoints in a cycle that nothing frees.
         Cycle = 17,
         /// A wait's time passed with no wanted signal.
         TimedOut = 18,

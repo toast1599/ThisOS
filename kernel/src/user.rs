@@ -685,6 +685,19 @@ fn send(handle_arg: u64, buf: u64, len: u64, handles: u64, count_arg: u64) -> Re
         *number = u32::from_le_bytes(*chunk);
     }
     let process = process();
+    // A cycle of endpoints queued in each other is never dropped, and the
+    // send that would close one carries an endpoint at which an endpoint
+    // waits already. The big lock keeps other sends out until this one
+    // queues; receives and closes only take endpoints off queues. Handles
+    // that take refuses are left for it to report.
+    for &number in &numbers[..count] {
+        if let Ok((Object::Channel(carried), rights)) = process.get(number)
+            && rights.contains(Rights::TRANSFER)
+            && carried.holds_endpoints()
+        {
+            return Err(Error::Cycle);
+        }
+    }
     endpoint.send(|| {
         let handles = process.take(&numbers[..count], |object, rights| {
             if !rights.contains(Rights::TRANSFER) {

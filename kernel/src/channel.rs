@@ -63,6 +63,15 @@ impl Endpoint {
         Arc::ptr_eq(&self.channel, &other.channel)
     }
 
+    /// Whether a message carrying an endpoint waits here. Sending such an
+    /// endpoint could close a cycle of endpoints queued in each other,
+    /// which nothing would ever drop.
+    pub fn holds_endpoints(&self) -> bool {
+        self.channel.lock().any_queued(self.side, |(object, _)| {
+            matches!(object, Object::Channel(_))
+        })
+    }
+
     /// Sends the message `make` returns to the peer; see [`Channel::send`].
     /// `make` runs under the channel's lock, so it must drop no object.
     pub fn send(

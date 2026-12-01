@@ -200,6 +200,14 @@ impl<T> Channel<T> {
     pub fn discard(&mut self, side: Side) -> Option<Message<T>> {
         self.queues[side.index()].pop_front()
     }
+
+    /// Whether a message waiting at `side` carries a handle `pred` accepts.
+    pub fn any_queued(&self, side: Side, pred: impl FnMut(&T) -> bool) -> bool {
+        self.queues[side.index()]
+            .iter()
+            .flat_map(|message| &message.handles)
+            .any(pred)
+    }
 }
 
 impl<T> Default for Channel<T> {
@@ -321,6 +329,21 @@ mod tests {
         assert_eq!(refused, Err(Error::PeerClosed));
         assert_eq!(receive(&mut channel, Side::Second), Ok(message(1, &[])));
         assert_eq!(receive(&mut channel, Side::Second), Err(Error::PeerClosed));
+    }
+
+    #[test]
+    fn any_queued_looks_only_at_the_handles_waiting_at_its_side() {
+        let mut channel = Channel::new();
+        let is_b = |handle: &char| *handle == 'b';
+        send(&mut channel, Side::First, 1, &['a']);
+        send(&mut channel, Side::First, 2, &['c', 'b']);
+        send(&mut channel, Side::Second, 3, &['d']);
+        assert!(channel.any_queued(Side::Second, is_b));
+        assert!(!channel.any_queued(Side::First, is_b));
+        receive(&mut channel, Side::Second).unwrap();
+        assert!(channel.any_queued(Side::Second, is_b));
+        receive(&mut channel, Side::Second).unwrap();
+        assert!(!channel.any_queued(Side::Second, is_b));
     }
 
     #[test]
