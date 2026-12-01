@@ -2,10 +2,10 @@
 //! each thread claims a CPU slot of its own on first use and frees it when
 //! it exits, so parallel tests never share a held list. The counter moves
 //! a [`STEP`] on every read, so a spin reaches its limit after a hundred
-//! reads.
+//! reads; [`read_on`] shows another thread how far it has got.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::{CPUS, MAX_CPUS, Platform};
 
@@ -16,6 +16,13 @@ pub const HZ: u64 = 1000;
 pub const STEP: u64 = 10;
 
 static TAKEN: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+static LAST_READ: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// The counter's last read by the thread on `cpu`.
+pub fn read_on(cpu: usize) -> u64 {
+    LAST_READ[cpu].load(Ordering::Relaxed)
+}
 
 /// A claimed CPU slot, freed when its thread exits.
 struct Slot(usize);
@@ -31,6 +38,7 @@ impl Slot {
         };
         // A thread that panicked holding locks left its list behind.
         CPUS[cpu].reset();
+        LAST_READ[cpu].store(0, Ordering::Relaxed);
         Self(cpu)
     }
 }
@@ -58,6 +66,7 @@ impl Platform for Host {
         NOW.with(|now| {
             let read = now.get();
             now.set(read + STEP);
+            LAST_READ[Self::cpu()].store(read, Ordering::Relaxed);
             read
         })
     }

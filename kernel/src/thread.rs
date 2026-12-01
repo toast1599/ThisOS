@@ -500,6 +500,7 @@ pub fn park_until(deadline: u64) -> Wake {
 }
 
 fn park_with(deadline: Option<u64>) -> Wake {
+    assert_holds_nothing("parked");
     Arch::without_interrupts(|| {
         with(|scheduler| {
             assert!(scheduler.idle.is_some(), "the idle thread parked");
@@ -606,6 +607,7 @@ pub fn wake() {
 /// Ends the running thread. The reaper frees it, since nothing can free a
 /// thread's stack while the thread runs on it.
 pub fn exit() -> ! {
+    assert_holds_nothing("exited");
     Arch::without_interrupts(|| switch(Place::Dead));
     panic!("a thread ran after it exited");
 }
@@ -614,8 +616,17 @@ pub fn exit() -> ! {
 /// the trap may have come in on a stack the CPU starts the next such trap
 /// on, so nothing may preempt the thread there. The reaper frees it.
 pub fn exit_from_trap() -> ! {
+    assert_holds_nothing("exited");
     switch(Place::Dead);
     panic!("a thread ran after it exited");
+}
+
+/// Panics if the running thread holds a lock as it parks or exits: the
+/// lock's spinners would wait on it for good, and their spin limit doesn't
+/// count while its holder is off its CPU.
+fn assert_holds_nothing(doing: &str) {
+    let held = thisos_locks::held(cpu::id());
+    assert!(held == Saved::default(), "a thread {doing} holding {held}");
 }
 
 /// Switches from the running thread, which goes to `place`, or back to its
@@ -841,18 +852,33 @@ mod tests {
         after: None,
     };
 
-    // The holder parks with the lock, so ticks switch between it and the
-    // spinner, and each keeps its own held list and spin.
+    #[test_case]
+    const PARKING_WITH_A_LOCK_HELD_PANICS: ExpectPanic = ExpectPanic {
+        name: "thisos_kernel::thread::tests::parking_with_a_lock_held_panics",
+        run: || {
+            let _held = OUTER.lock();
+            park();
+        },
+        message: "a thread parked holding [TEST_OUTER]",
+        after: None,
+    };
+
+    // The holder spins on CPU 1, so it runs all through the spin. With one
+    // CPU an unlisted guard names no holder, so the count runs all the same.
     #[test_case]
     const A_LOCK_HELD_PAST_THE_SPIN_LIMIT_PANICS: ExpectPanic = ExpectPanic {
         name: "thisos_kernel::thread::tests::a_lock_held_past_the_spin_limit_panics",
         run: || {
             static HELD: AtomicBool = AtomicBool::new(false);
-            spawn(|| {
+            if cpu::count() == 1 {
+                let _held = OUTER.try_lock_unlisted();
+                drop(OUTER.lock());
+            }
+            spawn_on(1, || {
                 let _held = OUTER.lock();
                 HELD.store(true, Ordering::Release);
                 loop {
-                    park();
+                    spin_loop();
                 }
             });
             spin_until("the holder to take the lock", || {
@@ -863,6 +889,46 @@ mod tests {
         message: "spun 1 s for TEST_OUTER (1) on CPU 0, thread ",
         after: Some(|| thisos_locks::spinning(0) == Some(Rank::TEST_OUTER)),
     };
+
+    // CPU 1 runs the holder once in 121 ticks, 1.21 s, and preempts it
+    // holding the lock nearly every time, so CPU 0 spins past the limit's
+    // second on a holder that isn't running.
+    #[test_case]
+    fn a_spin_waits_out_a_preempted_holder() {
+        static STOP: AtomicBool = AtomicBool::new(false);
+        if !testing::several_cpus() {
+            return;
+        }
+        STOP.store(false, Ordering::Relaxed);
+        for _ in 0..120 {
+            spawn_on(1, || {
+                while !STOP.load(Ordering::Relaxed) {
+                    spin_loop();
+                }
+            });
+        }
+        spawn_on(1, || {
+            while !STOP.load(Ordering::Relaxed) {
+                let _held = OUTER.lock();
+                for _ in 0..10_000 {
+                    spin_loop();
+                }
+            }
+        });
+        let end = timer::ticks() + 3 * u64::from(timer::HZ);
+        let mut longest = 0;
+        while timer::ticks() < end {
+            let started = timer::ticks();
+            drop(OUTER.lock());
+            longest = longest.max(timer::ticks() - started);
+        }
+        STOP.store(true, Ordering::Relaxed);
+        wait_for_exits();
+        assert!(
+            longest > u64::from(timer::HZ),
+            "the longest spin took {longest} ticks, so none outlasted the limit"
+        );
+    }
 
     // Neither the spawned threads nor this one yields, so all three make
     // progress only if ticks preempt them.

@@ -55,12 +55,15 @@ pub fn run(pages: Range<u64>) {
     };
     let started = tsc::read();
     loop {
+        // The time first: a tick may preempt this thread for longer than
+        // the limit, and the answers that came in meanwhile count.
+        let late = tsc::read().wrapping_sub(started) >= hz;
         let left = PENDING.load(Ordering::Acquire);
         if left == 0 {
             return;
         }
         assert!(
-            tsc::read().wrapping_sub(started) < hz,
+            !late,
             "{} didn't answer a TLB shootdown of {:#x}..{:#x} within 1 s",
             Cpus(left),
             pages.start,

@@ -23,7 +23,9 @@
 //! between reading the CPU's index and writing its list.
 //!
 //! Spinning for a lock longer than a second panics in every build, naming
-//! the lock, the spinning CPU and thread, and the holder. A spin past 10 ms
+//! the lock, the spinning CPU and thread, and the holder. The second counts
+//! only while both the spinner and a recorded holder run, and the big
+//! kernel lock, [`Rank::BIG`], has none. A spin past 10 ms
 //! calls the hook set with [`on_long_spin`] once, so the kernel can show
 //! the wait before the panic.
 //!
@@ -394,7 +396,8 @@ impl<T, P: Platform> Lock<T, P> {
 
     /// Takes the lock, spinning until it's free. Panics in debug builds if
     /// a lock of this rank or above is held, when [`MAX_HELD`] are held,
-    /// and after spinning for a second.
+    /// and after spinning for a second while both this thread and the
+    /// holder ran, unless the lock is [`Rank::BIG`].
     pub fn lock(&self) -> Guard<'_, T, P> {
         if cfg!(debug_assertions) {
             self.check_order(&CPUS[P::cpu()]);
@@ -452,13 +455,20 @@ impl<T, P: Platform> Lock<T, P> {
         }
     }
 
-    // The CPU is read afresh each time, since a tick can move the spinning
-    // thread, whose spin goes with it.
+    // The limit counts only time in which both this thread and the holder
+    // ran: a tick that preempts either one, behind however many ready
+    // threads, holds nothing up for good. The kernel panics when a thread
+    // parks or exits holding a lock instead. BIG has no limit: it is taken
+    // with nothing else held, and its holder gives it up around every park,
+    // so a holder that never lets go is stuck on another lock, whose own
+    // limit fires, or runs a syscall that long. A thread stays on one CPU.
     fn spin(&self) -> spin::MutexGuard<'_, T> {
-        CPUS[P::cpu()]
+        let cpu = P::cpu();
+        CPUS[cpu]
             .spinning
             .store(self.rank.number, Ordering::Relaxed);
-        let started = P::counter();
+        let first = P::counter();
+        let (mut started, mut last) = (first, first);
         let hz = P::counter_hz().filter(|&hz| hz != 0);
         let mut told = false;
         loop {
@@ -466,23 +476,40 @@ impl<T, P: Platform> Lock<T, P> {
             if !self.mutex.is_locked()
                 && let Some(guard) = self.mutex.try_lock()
             {
-                CPUS[P::cpu()].spinning.store(NONE, Ordering::Relaxed);
+                CPUS[cpu].spinning.store(NONE, Ordering::Relaxed);
                 return guard;
             }
             let Some(hz) = hz else {
                 continue;
             };
-            let spun = P::counter().wrapping_sub(started);
-            if !told && spun >= hz / 100 {
+            let now = P::counter();
+            // A gap this long between two reads means this thread was off
+            // its CPU in between.
+            if now.wrapping_sub(last) > hz / 100 || self.holder_off_cpu() {
+                started = now;
+            }
+            last = now;
+            if !told && now.wrapping_sub(first) >= hz / 100 {
                 told = true;
                 if let Some(hook) = ON_LONG_SPIN.get() {
-                    hook(P::cpu());
+                    hook(cpu);
                 }
             }
-            if spun >= hz {
-                self.stuck(P::cpu());
+            if now.wrapping_sub(started) >= hz && self.rank != Rank::BIG {
+                self.stuck(cpu);
             }
         }
+    }
+
+    /// Whether the lock's recorded holder is a thread that isn't running on
+    /// its CPU. A holder recorded without a thread, or not recorded, as an
+    /// unlisted guard's isn't, counts as running.
+    fn holder_off_cpu(&self) -> bool {
+        let Some(on) = CPUS.get(self.holder_cpu.load(Ordering::Relaxed)) else {
+            return false;
+        };
+        let holder = self.holder_thread.load(Ordering::Relaxed);
+        holder != NO_THREAD && on.thread() != Some(holder)
     }
 
     fn stuck(&self, cpu: usize) -> ! {
@@ -567,6 +594,7 @@ impl<T, P: Platform> Drop for Guard<'_, T, P> {
 mod tests {
     use std::boxed::Box;
     use std::string::String;
+    use std::sync::Arc;
     use std::thread;
 
     use super::host::Host;
@@ -687,35 +715,74 @@ mod tests {
         assert_ne!(TOLD.load(Ordering::Relaxed) & (1 << spinner), 0);
     }
 
+    /// Spawns a thread, as thread 9, that takes `lock` and gives it back, and
+    /// returns its CPU and handle once its counter has run two seconds.
+    /// Panics if it took the lock or panicked by then.
+    fn spin_two_seconds<'s>(
+        scope: &'s thread::Scope<'s, '_>,
+        lock: &'s TestLock,
+    ) -> (usize, thread::ScopedJoinHandle<'s, ()>) {
+        let spinner = Arc::new(AtomicUsize::new(NOBODY));
+        let on = Arc::clone(&spinner);
+        let handle = scope.spawn(move || {
+            running::<Host>(9);
+            on.store(Host::cpu(), Ordering::Relaxed);
+            drop(lock.lock());
+        });
+        loop {
+            let cpu = spinner.load(Ordering::Relaxed);
+            assert!(!handle.is_finished(), "the spinner stopped within 2 s");
+            if cpu != NOBODY && host::read_on(cpu) >= 2 * host::HZ {
+                return (cpu, handle);
+            }
+            thread::yield_now();
+        }
+    }
+
     #[test]
-    fn a_spin_names_a_holder_that_left_its_cpu() {
+    fn a_spin_waits_out_a_holder_off_its_cpu() {
         let lock = TestLock::new(Rank::FRAMES, 0);
-        let switching = TestLock::new(Rank::SCHEDULER, 0);
+        running::<Host>(3);
+        let held = lock.lock();
+        running::<Host>(4);
+        thread::scope(|scope| {
+            let (_, spinner) = spin_two_seconds(scope, &lock);
+            drop(held);
+            spinner.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_spin_counts_from_when_its_holder_ran_again() {
+        let lock = TestLock::new(Rank::FRAMES, 0);
         running::<Host>(3);
         let _held = lock.lock();
-        let guard = switching.lock();
-        let left = switch_held::<Host>(&Saved::default());
-        drop(guard);
         running::<Host>(4);
-        let text = thread::scope(|scope| {
-            scope
-                .spawn(|| drop(lock.lock()))
-                .join()
-                .map_err(panic_text)
-                .unwrap_err()
+        let (spinner, text) = thread::scope(|scope| {
+            let (spinner, handle) = spin_two_seconds(scope, &lock);
+            running::<Host>(3);
+            (spinner, handle.join().map_err(panic_text).unwrap_err())
         });
-        assert!(
-            text.ends_with(&std::format!(
-                "held by CPU {} thread 3, which isn't running, so its list is saved",
+        assert_eq!(
+            text,
+            std::format!(
+                "spun 1 s for FRAMES (80) on CPU {spinner}, thread 9 holding []; \
+                 held by CPU {} thread 3, which holds [FRAMES]",
                 Host::cpu()
-            )),
-            "{text}"
+            )
         );
-        assert_eq!(std::format!("{left}"), "[FRAMES]");
-        // Back to the thread that holds the lock, so its guard drops.
-        let guard = switching.lock();
-        switch_held::<Host>(&left);
-        drop(guard);
+    }
+
+    #[test]
+    fn a_spin_on_the_big_lock_has_no_limit() {
+        let big = TestLock::new(Rank::BIG, 0);
+        running::<Host>(3);
+        let held = big.lock();
+        thread::scope(|scope| {
+            let (_, spinner) = spin_two_seconds(scope, &big);
+            drop(held);
+            spinner.join().unwrap();
+        });
     }
 
     #[test]
