@@ -39,10 +39,16 @@ static STARTED: AtomicUsize = AtomicUsize::new(0);
 /// How long a test may run, in seconds, before the watchdog stops it.
 const LIMIT: u64 = 10;
 
-/// What ends the probe the running test runs, and the CPU it runs on, set
-/// while it runs. The other CPUs' traps leave it alone: they take timer
-/// interrupts meanwhile, and run no probe of their own to abandon.
-static EXPECTED: Lock<Option<(usize, Expectation)>> = Lock::new(Rank::TEST_EXPECTED, None);
+/// The CPU the running test's probe runs on, set while it runs, or
+/// [`NO_PROBE`]. Other CPUs' traps check it before [`EXPECTED`] and leave
+/// that alone: they would hold its lock just as the probe's trap tries it.
+static PROBING: AtomicUsize = AtomicUsize::new(NO_PROBE);
+
+/// What [`PROBING`] holds while no probe runs.
+const NO_PROBE: usize = usize::MAX;
+
+/// What ends the probe the running test runs, set while it runs.
+static EXPECTED: Lock<Option<Expectation>> = Lock::new(Rank::TEST_EXPECTED, None);
 
 /// Whether the trap handler that stopped the last [`expect_timeout`]
 /// probe found user access blocked.
@@ -333,24 +339,26 @@ pub fn user_access_blocked_at_timeout() -> bool {
 }
 
 fn catch(expectation: Expectation, probe: Probe) {
-    *EXPECTED.lock() = Some((cpu::id(), expectation));
+    PROBING.store(cpu::id(), Ordering::Relaxed);
+    *EXPECTED.lock() = Some(expectation);
     Arch::catch(probe);
     *EXPECTED.lock() = None;
+    PROBING.store(NO_PROBE, Ordering::Relaxed);
 }
 
 /// Abandons the running probe when `trap` is what its test expects, on the
 /// probe's CPU, and returns whether it did. The kernel's trap handler calls
-/// this first. Through `try_lock`, because a timer interrupt can come while
-/// `catch` holds the lock; no probe runs then. Unlisted, since a handler's
-/// try must not panic over the interrupted code's held list.
+/// this first. Only the probe's CPU looks at [`EXPECTED`], and through
+/// `try_lock`, because a timer interrupt can come while `catch` holds the
+/// lock; no probe runs then. Unlisted, since a handler's try must not panic
+/// over the interrupted code's held list.
 pub(crate) fn caught(trap: Trap, frame: &mut <Arch as Platform>::TrapFrame) -> bool {
-    let Some((probing, expected)) = EXPECTED.try_lock_unlisted().and_then(|expected| *expected)
-    else {
-        return false;
-    };
-    if probing != cpu::id() {
+    if PROBING.load(Ordering::Relaxed) != cpu::id() {
         return false;
     }
+    let Some(expected) = EXPECTED.try_lock_unlisted().and_then(|expected| *expected) else {
+        return false;
+    };
     let matches = match expected {
         Expectation::Trap(accepts) => accepts(trap),
         Expectation::Timeout(at) => {
@@ -508,14 +516,45 @@ impl Run {
 mod tests {
     use alloc::format;
 
-    use thisos_hal::Probe;
+    use thisos_hal::{Cpu, Probe, Trap};
 
-    use core::sync::atomic::Ordering;
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     use super::{Brief, ExpectPanic, Run, STARTED, Summary, Test};
+    use crate::{Arch, cpu, thread, timer};
 
     fn brief(run: Option<Run>, pass: bool) -> alloc::string::String {
         format!("{}", Brief(&Summary { run, pass }))
+    }
+
+    // Every trap on every CPU asks `caught` first, so a probe's trap has to
+    // be caught while the other CPUs trap as fast as they can.
+    #[test_case]
+    fn other_cpus_traps_leave_a_probes_trap_alone() {
+        static STOP: AtomicBool = AtomicBool::new(false);
+        if !super::several_cpus() {
+            return;
+        }
+        STOP.store(false, Ordering::Relaxed);
+        for cpu in 1..cpu::count() {
+            thread::spawn_on(cpu, || {
+                while !STOP.load(Ordering::Relaxed) {
+                    Arch::breakpoint();
+                }
+            });
+        }
+        let end = timer::ticks() + u64::from(timer::HZ);
+        let mut probes = 0u64;
+        while timer::ticks() < end {
+            super::expect_trap(
+                |trap| matches!(trap, Trap::PageFault { .. }),
+                Probe::ReadGuardPage,
+            );
+            probes += 1;
+        }
+        STOP.store(true, Ordering::Relaxed);
+        thread::wait_for_exits();
+        log::info!("{probes} probes caught while the other CPUs trapped");
     }
 
     // Four tests, the last of which expects a panic, so it runs last.
