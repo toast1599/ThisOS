@@ -218,19 +218,19 @@ fn with<T>(f: impl FnOnce(&mut Scheduler) -> T) -> T {
     on(cpu::id(), f)
 }
 
-/// A stack for a thread the kernel makes for itself, `what`.
-fn own_stack(what: &str) -> paging::Stack {
+/// A stack for a thread the kernel makes for itself on CPU `cpu`, `what`.
+fn own_stack(what: &str, cpu: usize) -> paging::Stack {
     let Some(stack) = paging::map_stack(STACK_SIZE) else {
-        panic!("no frames for {what}'s stack on CPU {}", cpu::id());
+        panic!("no frames for {what}'s stack on CPU {cpu}");
     };
     stack
 }
 
-/// This CPU's reaper.
-fn new_reaper() -> Box<Thread> {
+/// CPU `cpu`'s reaper.
+fn new_reaper(cpu: usize) -> Box<Thread> {
     Box::new(Thread::new(
-        cpu::id(),
-        Some(Arch::new_context(own_stack("the reaper"), start)),
+        cpu,
+        Some(Arch::new_context(own_stack("the reaper", cpu), start)),
         Some(Entry::Kernel(Box::new(reaper))),
         None,
         None,
@@ -243,12 +243,12 @@ fn new_reaper() -> Box<Thread> {
 pub fn init() {
     let idle = Box::new(Thread::new(
         0,
-        Some(Arch::new_context(own_stack("the idle thread"), idle)),
+        Some(Arch::new_context(own_stack("the idle thread", 0), idle)),
         None,
         None,
         None,
     ));
-    let reaper = new_reaper();
+    let reaper = new_reaper(0);
     let boot = Box::new(Thread::new(0, None, None, None, None));
     thisos_locks::running::<Arch>(boot.id);
     let scheduler = Scheduler::new(boot, Some(idle), reaper);
@@ -259,13 +259,43 @@ pub fn init() {
     );
 }
 
-/// Makes the running code this AP's idle thread, makes its reaper, and
-/// runs the idle thread. An AP runs this once it has checked in, with
-/// interrupts off.
+/// Each AP's reaper, from [`make_reapers`] until [`run_ap`] takes it. The
+/// boot CPU makes them with interrupts on, since an AP runs with them off
+/// until its scheduler is in, and mapping a stack with them off can
+/// deadlock against another CPU's TLB shootdown.
+static REAPERS: [Lock<Option<Box<Thread>>>; MAX_CPUS] =
+    [const { Lock::new(Rank::REAPERS, None) }; MAX_CPUS];
+
+/// Makes the reapers of CPUs 1 to `listed`, which `cpu::start` is about to
+/// start.
+pub fn make_reapers(listed: usize) {
+    for (cpu, slot) in REAPERS.iter().enumerate().skip(1).take(listed) {
+        let reaper = new_reaper(cpu);
+        *slot.lock() = Some(reaper);
+    }
+}
+
+/// Unmaps the stacks of the reapers [`make_reapers`] made for CPUs that
+/// didn't start. `cpu::start` calls this once every AP that started has
+/// taken its own.
+pub fn free_unused_reapers() {
+    for slot in &REAPERS {
+        let unused = slot.lock().take();
+        if let Some(mut reaper) = unused {
+            free_stack(&mut reaper);
+        }
+    }
+}
+
+/// Makes the running code this AP's idle thread, takes the reaper the boot
+/// CPU made for it, and runs the idle thread. An AP runs this once it has
+/// checked in, with interrupts off.
 pub fn run_ap() -> ! {
     panic::stop_if_reporting();
     let idle = Box::new(Thread::new(cpu::id(), None, None, None, None));
-    let reaper = new_reaper();
+    let Some(reaper) = REAPERS[cpu::id()].lock().take() else {
+        unreachable!("cpu::start makes a reaper for every AP it starts");
+    };
     thisos_locks::running::<Arch>(idle.id);
     let scheduler = Scheduler::new(idle, None, reaper);
     Arch::without_interrupts(|| *SCHEDULERS[cpu::id()].lock() = Some(scheduler));
@@ -1084,18 +1114,24 @@ mod tests {
         assert_eq!(Arch::heap_stats().allocated, allocated);
     }
 
-    // The thread is ready, not parked, when the unpark comes, which
-    // interrupts being off in this thread guarantees.
+    // The thread waits for GO before it parks, so it can't be parked when
+    // the unpark comes.
     #[test_case]
     fn an_unpark_before_the_park_isnt_lost() {
+        static ID: AtomicU64 = AtomicU64::new(u64::MAX);
+        static GO: AtomicBool = AtomicBool::new(false);
         static WAKE: Lock<Option<Wake>> = Lock::new(Rank::TEST_OUTER, None);
-        Arch::without_interrupts(|| {
-            spawn(|| *WAKE.lock() = Some(park()));
-            let Some(id) = with(|scheduler| scheduler.ready.back().map(|thread| thread.id)) else {
-                panic!("the spawned thread isn't ready");
-            };
-            unpark(id);
+        spawn(|| {
+            ID.store(id(), Ordering::Relaxed);
+            // Acquire, pairing with the store after the unpark.
+            spin_until("GO", || GO.load(Ordering::Acquire));
+            *WAKE.lock() = Some(park());
         });
+        spin_until("the thread to start", || {
+            ID.load(Ordering::Relaxed) != u64::MAX
+        });
+        unpark(ID.load(Ordering::Relaxed));
+        GO.store(true, Ordering::Release);
         spin_until("the thread to return from its park", || {
             WAKE.lock().is_some()
         });

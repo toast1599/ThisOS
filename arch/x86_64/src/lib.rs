@@ -105,6 +105,10 @@ impl Cpu for X86_64 {
         x86_64::instructions::interrupts::enable_and_hlt();
     }
 
+    fn interrupts_enabled() -> bool {
+        x86_64::instructions::interrupts::are_enabled()
+    }
+
     fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
         x86_64::instructions::interrupts::without_interrupts(f)
     }

@@ -109,6 +109,7 @@ pub fn start() {
                 timeout_ms,
             } => {
                 listed = n;
+                thread::make_reapers(n);
                 log::info!("cpu: starting {n} more CPUs, waiting up to {timeout_ms} ms for each");
             }
             CpuStart::Up {
@@ -137,6 +138,7 @@ pub fn start() {
     // So that nothing after init finds an AP's scheduler missing, or its
     // allocations still under way.
     thread::wait_for_cpus(running);
+    thread::free_unused_reapers();
     RUNNING.store(running, Ordering::Relaxed);
     if listed > 0 {
         log::info!("cpu: {running} of {} running", listed + 1);

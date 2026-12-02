@@ -1,6 +1,6 @@
 //! The timer tick, which counts time for the test watchdog.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use thisos_hal::{Cpu, Platform};
 
@@ -11,6 +11,8 @@ pub const HZ: u32 = 100;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
 
+static STARTED: AtomicBool = AtomicBool::new(false);
+
 /// Starts the timer and turns interrupts on.
 pub fn init() {
     let frequency = Arch::start_timer(HZ);
@@ -20,6 +22,13 @@ pub fn init() {
         frequency.source
     );
     Arch::enable_interrupts();
+    STARTED.store(true, Ordering::Relaxed);
+}
+
+/// Whether [`init`] has run: before it, the boot CPU runs alone with
+/// interrupts off.
+pub fn started() -> bool {
+    STARTED.load(Ordering::Relaxed)
 }
 
 /// The ticks since [`init`]. Ticks that come while interrupts are off,

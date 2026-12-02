@@ -132,6 +132,10 @@ impl Cpu for Aarch64 {
         barrier::isb(barrier::SY);
     }
 
+    fn interrupts_enabled() -> bool {
+        !DAIF.is_set(DAIF::I)
+    }
+
     fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
         let masked = DAIF.is_set(DAIF::I);
         DAIF.modify(DAIF::I::Masked);

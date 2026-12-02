@@ -104,6 +104,8 @@ impl Rank {
     pub const MEMORY: Self = Self::new(90, "MEMORY");
     /// User writes waiting for room in the log.
     pub const WAITERS: Self = Self::new(100, "WAITERS");
+    /// The APs' reapers, which the boot CPU makes before it starts them.
+    pub const REAPERS: Self = Self::new(105, "REAPERS");
     /// Kernel tests: a lock taken with interrupts off, after the rest.
     pub const TEST_LATE: Self = Self::new(110, "TEST_LATE");
     /// How a process ended. Taken with interrupts off, from a user fault's
@@ -135,6 +137,7 @@ impl Rank {
         Self::FRAMES,
         Self::MEMORY,
         Self::WAITERS,
+        Self::REAPERS,
         Self::TEST_LATE,
         Self::PROCESS_END,
         Self::TEST_EXPECTED,

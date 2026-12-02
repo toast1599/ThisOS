@@ -127,6 +127,9 @@ pub trait Cpu {
     /// handler has, with interrupts on.
     fn wait_for_interrupt();
 
+    /// Whether interrupts reach the trap handler on this CPU right now.
+    fn interrupts_enabled() -> bool;
+
     /// Runs `f` with interrupts off, then turns them back on if they were
     /// on before.
     fn without_interrupts<R>(f: impl FnOnce() -> R) -> R;

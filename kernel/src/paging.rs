@@ -2,6 +2,11 @@
 //! loader's at boot. Trap handlers never touch them: their lock is a spin
 //! lock, and a handler that found it held by the code it interrupted would
 //! never return.
+//!
+//! Nor does code with interrupts off, once the timer has started: an unmap
+//! holds the lock until every other running CPU has answered its TLB
+//! shootdown, and a CPU spinning for the lock with interrupts off never
+//! answers. `with` asserts it.
 
 use core::ops::{Deref, Range};
 #[cfg(test)]
@@ -10,12 +15,12 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use thisos_frames::Frame;
 #[cfg(test)]
 use thisos_hal::Translation;
-use thisos_hal::{AddressSpace as _, MapError, PageTables as _, Platform};
+use thisos_hal::{AddressSpace as _, Cpu as _, MapError, PageTables as _, Platform};
 use thisos_locks::Rank;
 
 use crate::Lock;
 use crate::memory::Mapping;
-use crate::{Arch, frames};
+use crate::{Arch, frames, timer};
 
 type PageTables = <Arch as Platform>::PageTables;
 /// A user address space, whose mappings hold memory objects.
@@ -53,6 +58,11 @@ pub fn init() {
 }
 
 fn with<T>(f: impl FnOnce(&mut Kernel) -> T) -> T {
+    assert!(
+        Arch::interrupts_enabled() || !timer::started(),
+        "took the page-table lock with interrupts off, where a TLB shootdown \
+         can't reach this CPU"
+    );
     let mut kernel = PAGE_TABLES.lock();
     let Some(kernel) = kernel.as_mut() else {
         panic!("paging::init didn't run");
