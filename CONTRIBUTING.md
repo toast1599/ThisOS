@@ -14,9 +14,34 @@ An ADR has a status line, a date, and three sections: Context, Decision and Cons
 
 ## Work items
 
-Each milestone is a GitHub milestone, and each of its work items is a GitHub issue. An item's issue is opened when work on it starts, and the commit that finishes it closes it. A work item is small enough to review in one sitting, and ends with something that builds or boots.
+Each milestone is a GitHub milestone, and each of its work items is a GitHub issue. An item's issue is opened when work on it starts, and the item's last commit closes it; Commits and landing below says how its commits are written and how they land. A work item is small enough to review in one sitting, and ends with something that builds or boots.
 
 aarch64 runs behind x86_64 ([0006](docs/adr/0006-aarch64-behind-x86_64.md)). A work item is built and tested for x86_64. When it adds a HAL call, the aarch64 crate gets a stub that panics with `<call> isn't ported to aarch64`, and `cargo xtask ci` has to stay green, which builds and lints aarch64 too. A port to aarch64 is a work item of its own, scheduled through a decision round, and a milestone's closing notes list what aarch64 still lacks.
+
+## Commits and landing
+
+Every commit is one logical change that builds and passes the checks on its own, so that `git bisect` can stop anywhere in the history. A work item can take several commits, and no commit holds parts of two.
+
+A commit message starts with a subject in the imperative that says what changed, about 60 characters and never over 72, such as `Check the ready queue before an idle CPU sleeps`, then a blank line. A body follows only when the reason isn't obvious from the subject, or to record a decision (see Decisions). Trailers come last, one per line:
+
+- `Fixes: <SHA> ("<subject>")` when the commit that introduced the bug is known, with the first 12 hex digits of its SHA and its subject, on one line however long: `Fixes: 9a507c6e556c ("Spread init's programs over every CPU")`.
+- `Refs #N` on each of work item N's commits but the last, and `Closes #N` on the last, which closes the issue when it reaches `main`. No other commit puts a closing keyword (`close`, `fix` or `resolve`, in any form) before an issue number, since GitHub would close the issue then.
+- No `Co-authored-by` trailers.
+
+Each work item gets a branch from `main` named `<issue>-<short-name>`, such as `123-practices`, which is pushed to GitHub so that CI runs on it. An item too large to review at once lands in parts, each from a branch of its own, such as `123-release`, and only the last part's tip says `Closes #N`. A problem found in review is fixed in the commit that has it, not in a new one: `git commit --fixup=<sha>`, `git rebase --autosquash origin/main`, then `git push --force-with-lease` to the item's branch. `main` is never force-pushed.
+
+A branch lands once CI has passed on its pushed tip and the maintainer has reviewed it, by a fast-forward from the command line: `git push origin <branch>:main`. `main` then holds the exact commits CI tested, with their SHAs and signatures. If `main` has moved on since, the fast-forward is refused: the branch is rebased onto `origin/main`, pushed again, and lands once CI passes on its new tip. The repository has pull requests turned off, and nothing lands through a merge commit, which would break the linear history.
+
+Commits and tags are signed with an SSH key, which Git 2.34 and later can sign with. The key only signs, so pushing can stay on HTTPS. Once per clone, with the key in the SSH agent if it has a passphrase:
+
+```sh
+git config gpg.format ssh
+git config user.signingkey ~/.ssh/id_ed25519.pub
+git config commit.gpgSign true
+git config tag.gpgSign true
+```
+
+The public key goes on GitHub as a signing key, through Settings, SSH and GPG keys, New SSH key, key type Signing Key, or with `gh ssh-key add --type signing` once `gh auth refresh -s admin:ssh_signing_key` has granted the scope. GitHub then shows the commits as Verified.
 
 ## Toolchain
 
