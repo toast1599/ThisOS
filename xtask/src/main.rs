@@ -3,6 +3,7 @@ mod build;
 mod ci;
 mod clean;
 mod cmd;
+mod commits;
 mod flash;
 mod font;
 mod limine;
@@ -123,6 +124,17 @@ enum Command {
     },
     /// Run locally everything CI runs.
     Ci,
+    /// Check each commit after the base on its own with the faster half of
+    /// `ci`, then the tip with all of it, and record the tip as passed for
+    /// the pre-push hook.
+    Commits {
+        /// The commit the branch starts from; the ones after it are checked.
+        #[arg(long, default_value = "origin/main")]
+        base: String,
+    },
+    /// Install the pre-push hook, which refuses to push a branch unless
+    /// `commits` passed its tip.
+    Hooks,
     /// Empty cargo's target directories, the root workspace's and
     /// xtask's, but for the OVMF and Limine downloads.
     Clean {
@@ -135,6 +147,9 @@ enum Command {
     },
     /// Rasterize the console font into lib/console/src/font.
     Font,
+    /// Check the commit checked out; what `commits` runs on each commit.
+    #[command(hide = true)]
+    CommitCheck,
     /// Boot a kernel test ELF in QEMU; cargo's runner for `xtask test`.
     #[command(hide = true)]
     QemuTest {
@@ -247,6 +262,24 @@ fn run(command: Command) -> Result<()> {
             let steps = ci::steps()?;
             let plan = steps.iter().map(|step| step.name.clone()).collect();
             report::start("ci", plan, &logs)?;
+            report::all(steps)
+        }
+        Command::Commits { base } => {
+            let steps = commits::steps(&base)?;
+            let plan = steps.iter().map(|step| step.name.clone()).collect();
+            report::start("commits", plan, &logs)?;
+            report::all(steps)
+        }
+        Command::Hooks => {
+            report::start("hooks", names(["pre-push hook"]), &logs)?;
+            report::step("pre-push hook", commits::install_hook)
+        }
+        // Not in xtask-logs, which `commits` is writing to meanwhile.
+        Command::CommitCheck => {
+            let steps = commits::commit_steps()?;
+            let plan = steps.iter().map(|step| step.name.clone()).collect();
+            let title = format!("commit {}", commits::head()?);
+            report::start(&title, plan, &logs.with_file_name("xtask-commit-logs"))?;
             report::all(steps)
         }
         Command::Clean { all, summary } => {
