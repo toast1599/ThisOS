@@ -203,3 +203,4 @@ Between milestones 4 and 5, a milestone of its own, **SMP on x86_64**, runs the 
 - The name and API of the audited driver crate. Due at milestone 5.
 - Networking on the laptop: its only network device is Intel CNVi Wi-Fi, so matching QEMU there would need a Wi-Fi driver or a USB Ethernet adapter, which needs xHCI first.
 - Which loader boots riscv64.
+- Nested NMIs on x86_64. An `iretq` inside the NMI handler unblocks NMIs, and a nested one reuses the NMI's IST stack from the top, over the outer frame. Nothing hits this while a stop NMI halts and any other NMI panics, except the one kernel test that catches a self-sent NMI and returns; it needs an answer before the first NMI that returns, such as a perf-counter or watchdog NMI.

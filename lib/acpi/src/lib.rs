@@ -196,6 +196,10 @@ impl<'a> Madt<'a> {
             at += len;
         }
         let madt = Self { entries };
+        // ACPI lists an ID below 255 in a Local APIC entry only, so a
+        // duplicate is a firmware bug, and starting both entries would send
+        // INIT to a CPU already running the kernel under another index.
+        // Disabled entries are never started, and firmware pads with them.
         let startable = |cpu: &Cpu| cpu.state != State::Disabled;
         for (i, cpu) in madt.cpus().filter(startable).enumerate() {
             if madt

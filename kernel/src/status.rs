@@ -110,6 +110,9 @@ fn draw(cpu: usize, (line, spinning): &(Line<CELL>, bool)) {
     };
     // The last character stays a space, between this cell and the next.
     let text = line.as_str().bytes().chain(core::iter::repeat(b' '));
+    // A tick's draw between a spin redraw's swap and its draw_char leaves
+    // the older character on screen until that character changes again.
+    // That is cosmetic and hasn't been seen, so nothing guards against it.
     for (i, (shown, byte)) in SHOWN[cpu].iter().zip(text).take(CELL - 1).enumerate() {
         if shown.swap(byte | mark, Ordering::Relaxed) != byte | mark {
             thisos_console::draw_char(fb, left + i, row, char::from(byte), color);

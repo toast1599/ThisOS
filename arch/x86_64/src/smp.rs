@@ -382,6 +382,10 @@ extern "sysv64" fn ap_main(index: usize) -> ! {
     }
     // SeqCst, pairing with a panic's claim before it reads the count: the
     // panic either counts this CPU or finds the claim in the kernel's entry.
+    // Shootdowns skip this CPU until the count includes it, though it has
+    // used the kernel's tables since the trampoline, so a kernel page
+    // unmapped in between could stay in its TLB. Nothing unmaps one while
+    // kernel::cpu::start runs; an AP started later needs a full flush here.
     RUNNING.fetch_max(index + 1, Ordering::SeqCst);
     entry()
 }
