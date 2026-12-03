@@ -4,7 +4,7 @@ ThisOS is a general-purpose operating system written in Rust, built on a microke
 
 ## Status
 
-The design for the first milestones is settled. Milestones 1 to 4 are done on x86_64, in QEMU and on the test laptop: the kernel boots, runs user programs in address spaces of their own, and gives them handles, channels and shared memory. Next is SMP on x86_64, a milestone of its own before milestone 5 (user-space drivers). aarch64 runs in QEMU only, behind x86_64 ([ADR 0006](docs/adr/0006-aarch64-behind-x86_64.md)), with milestone 4's parity except that it has no serial port, and stays on one CPU until there is aarch64 hardware to test SMP on.
+The design for the first milestones is settled. Milestones 1 to 4 and the SMP milestone are done on x86_64, in QEMU and on the test laptop: the kernel boots on every core, runs user programs in address spaces of their own, and gives them handles, channels and shared memory. Next is milestone 5, user-space drivers. aarch64 runs in QEMU only, behind x86_64 ([ADR 0006](docs/adr/0006-aarch64-behind-x86_64.md)), with milestone 4's parity except that it has no serial port, and stays on one CPU until there is aarch64 hardware to test SMP on.
 
 - [docs/design.md](docs/design.md) describes the system and its milestones.
 - [docs/adr/](docs/adr/) holds the decisions that are hard to reverse.
@@ -19,8 +19,8 @@ flowchart TD
     M1["M1: Boot<br/>done"] --> M2["M2: Kernel core<br/>done"]
     M2 --> M3["M3: User mode<br/>done"]
     M3 --> M4["M4: Handles and IPC<br/>done"]
-    M4 --> S["SMP on x86_64<br/>next"]
-    S --> M5["M5: User-space drivers<br/>planned"]
+    M4 --> S["SMP on x86_64<br/>done"]
+    S --> M5["M5: User-space drivers<br/>next"]
     M5 --> M6["M6: Storage<br/>planned"]
     M6 --> M7["M7: std<br/>planned"]
 
@@ -80,13 +80,17 @@ Decisions: [ADR 0006](docs/adr/0006-aarch64-behind-x86_64.md), [ADR 0010](docs/a
 </details>
 
 <details>
-<summary>SMP on x86_64 (next)</summary>
+<summary>SMP on x86_64 (done)</summary>
 
-The kernel runs on every core: application processors started from the ACPI MADT, trap state, a run queue and a timer per CPU, one big kernel lock over what the existing object locks don't cover, and TLB shootdown across CPUs. It ends with `init`'s programs spread over every CPU and IPC round trips measured on one CPU and across two. aarch64 stays on one CPU. See [design.md, Milestones](docs/design.md#milestones).
+The kernel runs on every core: application processors started from the ACPI MADT; trap state, a run queue and a timer per CPU; one big kernel lock, held by syscall bodies only, over what the existing object locks don't cover; TLB shootdown for kernel mappings; and the tests run at several CPU counts. aarch64 stays on one CPU. See [design.md, Milestones](docs/design.md#milestones).
+
+`init` starts `hello` on every CPU, then a `ping` on CPU 1 with a `pong` on each CPU in turn. On the test laptop's 18 CPUs a 16-byte round trip takes 2.5 µs with both on CPU 1, 3.1 µs to the other thread of the same P-core, 5.1 to 5.3 µs to an E-core and up to 8 µs to an LP E-core; most of the difference is waking a halted CPU by IPI.
+
+Decisions: [ADR 0003](docs/adr/0003-ipc-channels.md) (measurements), [ADR 0011](docs/adr/0011-ap-startup-x86_64.md), [ADR 0012](docs/adr/0012-per-cpu-state.md).
 </details>
 
 <details>
-<summary>M5: User-space drivers (planned)</summary>
+<summary>M5: User-space drivers (next)</summary>
 
 Interrupts delivered to user space; handles for MMIO and I/O port ranges; serial and i8042 keyboard drivers in user space; a shell that runs programs from the ramdisk. The name and API of the audited driver crate are still open. See [design.md, User-space drivers](docs/design.md#user-space-drivers).
 </details>
