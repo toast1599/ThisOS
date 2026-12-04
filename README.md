@@ -32,9 +32,9 @@ flowchart TD
     classDef done fill:#bff0cb,stroke:#1a7f37,color:#0a3622
     classDef next fill:#fdeca0,stroke:#9a6700,color:#3d2a00
     classDef planned fill:#dde3e9,stroke:#6e7781,color:#1f2328
-    class M1,M2,M3,M4,A done
-    class S next
-    class M5,M6,M7 planned
+    class M1,M2,M3,M4,S,A done
+    class M5 next
+    class M6,M7 planned
 ```
 
 <details>
