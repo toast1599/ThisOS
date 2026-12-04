@@ -213,6 +213,7 @@ For aarch64 the ELF is `target/aarch64-unknown-none-softfloat/debug/thisos-kerne
 
 GitHub Actions runs on every push:
 
+- the banned-pattern scan
 - rustfmt
 - clippy with `-D warnings`, failing on any warning that isn't a lint too
 - host tests
