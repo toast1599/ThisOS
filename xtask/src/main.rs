@@ -136,7 +136,8 @@ enum Command {
     /// `commits` passed its tip.
     Hooks,
     /// Empty cargo's target directories, the root workspace's and
-    /// xtask's, but for the OVMF and Limine downloads.
+    /// xtask's, but for the OVMF and Limine downloads, and forget the tips
+    /// `commits` passed.
     Clean {
         /// Remove the OVMF and Limine downloads too.
         #[arg(long)]
@@ -284,9 +285,11 @@ fn run(command: Command) -> Result<()> {
         }
         Command::Clean { all, summary } => {
             let dirs = clean::dirs()?;
-            let plan = names(dirs.iter().map(|(name, _)| name.clone()));
+            let mut plan = names(dirs.iter().map(|(name, _)| name.clone()));
+            plan.push("pass records".into());
             report::start("clean", plan, &logs)?;
-            clean::clean(&dirs, all, summary)
+            clean::clean(&dirs, all, summary)?;
+            report::step("pass records", commits::forget)
         }
         Command::Font => {
             report::start("font", names(font::steps()), &logs)?;

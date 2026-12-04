@@ -3,6 +3,7 @@
 //! wasn't checked.
 
 use std::fs;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -11,7 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use thisos_report::Step;
 
 use crate::cmd::{exec, output};
-use crate::{build, ci, root};
+use crate::{ci, root};
 
 /// The steps of `cargo xtask commits`: the working tree is clean, the
 /// messages of the commits after `base` pass [`lint`], each of those
@@ -104,17 +105,8 @@ pub fn head() -> Result<String> {
 pub fn install_hook() -> Result<()> {
     let path = output(git().args(["rev-parse", "--git-path", "hooks/pre-push"]))?;
     let path = root().join(path.trim());
-    let passed = passed()?;
-    let passed = passed
-        .to_str()
-        .context("the target directory isn't UTF-8")?;
-    ensure!(
-        !passed.contains('\''),
-        "the hook quotes {passed:?} for sh, and it has a quote"
-    );
-    let hook = HOOK.replace("@PASSED@", passed);
     match fs::read_to_string(&path) {
-        Ok(old) if old != hook => bail!(
+        Ok(old) if old != HOOK => bail!(
             "{} is a pre-push hook xtask didn't write; move it aside first",
             path.display()
         ),
@@ -126,16 +118,17 @@ pub fn install_hook() -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    fs::write(&path, hook).with_context(|| format!("writing {}", path.display()))?;
+    fs::write(&path, HOOK).with_context(|| format!("writing {}", path.display()))?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
         .with_context(|| format!("making {} executable", path.display()))
 }
 
 /// The pre-push hook. Git gives it a line per ref pushed; a deleted ref
-/// has `(delete)` for its local ref, and tags don't need a check.
+/// has `(delete)` for its local ref, and tags don't need a check. It finds
+/// the records as [`passed`] does, from whichever worktree is pushing.
 const HOOK: &str = r#"#!/bin/sh
 # Written by `cargo xtask hooks`.
-passed='@PASSED@'
+passed="$(git rev-parse --path-format=absolute --git-common-dir)/xtask-commits" || exit 1
 status=0
 while read -r local_ref local_sha remote_ref remote_sha; do
     case $local_ref in
@@ -150,9 +143,23 @@ done
 exit $status
 "#;
 
-/// Where `commits` records the tips it passed, a file per SHA.
+/// Where `commits` records the tips it passed, a file per SHA: Git's common
+/// directory, which every worktree of the clone shares, as it shares the
+/// hook.
 fn passed() -> Result<PathBuf> {
-    Ok(build::target_dir()?.join("xtask-commits"))
+    let common = output(git().args(["rev-parse", "--path-format=absolute", "--git-common-dir"]))?;
+    Ok(PathBuf::from(common.trim()).join("xtask-commits"))
+}
+
+/// Forgets every tip `commits` passed.
+pub fn forget() -> Result<()> {
+    let dir = passed()?;
+    match fs::remove_dir_all(&dir) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {}", dir.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn git() -> Command {
