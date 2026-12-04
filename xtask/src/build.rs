@@ -72,7 +72,7 @@ impl Arch {
     /// returns its path: a ustar archive of the programs in
     /// [`ramdisk::PROGRAMS`], built for this architecture, the same for
     /// every image.
-    pub fn ramdisk(self, release: bool) -> Result<Option<PathBuf>> {
+    pub fn ramdisk(self, release: bool) -> Result<PathBuf> {
         let mut cargo_build = cargo();
         cargo_build.arg("build");
         for package in ramdisk::PROGRAMS {
@@ -96,7 +96,7 @@ impl Arch {
         let file =
             fs::File::create(&path).with_context(|| format!("creating {}", path.display()))?;
         ramdisk::write(&files, io::BufWriter::new(file))?;
-        Ok(Some(path))
+        Ok(path)
     }
 
     /// What follows `thisos` in the names of its files in [`target_dir`]:
@@ -178,7 +178,7 @@ pub fn build(arch: Arch, release: bool, kernel: Kernel) -> Result<Image> {
 
     let ramdisk = report::step("ramdisk programs", || arch.ramdisk(release))?;
     report::step("disk image", || {
-        arch.write_image(&elf, ramdisk.as_deref(), Some(&id), &path)
+        arch.write_image(&elf, Some(&ramdisk), Some(&id), &path)
     })?;
     Ok(Image { path, id })
 }

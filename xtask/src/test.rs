@@ -85,14 +85,13 @@ pub fn qemu(arch: Arch, cpus: u32, tcg: bool, build: &str) -> Result<()> {
     if tcg {
         command.push_str(" --tcg");
     }
-    if let Some(ramdisk) = arch.ramdisk(false)? {
-        let ramdisk = ramdisk.to_str().context("the ramdisk path isn't UTF-8")?;
-        ensure!(
-            !ramdisk.contains(char::is_whitespace),
-            "cargo splits its runner on whitespace, and the ramdisk path {ramdisk:?} has some"
-        );
-        command = format!("{command} --ramdisk {ramdisk}");
-    }
+    let ramdisk = arch.ramdisk(false)?;
+    let ramdisk = ramdisk.to_str().context("the ramdisk path isn't UTF-8")?;
+    ensure!(
+        !ramdisk.contains(char::is_whitespace),
+        "cargo splits its runner on whitespace, and the ramdisk path {ramdisk:?} has some"
+    );
+    command = format!("{command} --ramdisk {ramdisk}");
     exec(
         cargo()
             .env(runner, command)
