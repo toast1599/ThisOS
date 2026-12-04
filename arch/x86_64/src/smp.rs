@@ -16,6 +16,7 @@ use thisos_acpi::{HEADER_SIZE, Madt, RSDP_SIZE, State, Xsdt};
 use thisos_hal::{Cpu, CpuStart};
 use thisos_locks::MAX_CPUS;
 use x86_64::VirtAddr;
+use x86_64::registers::control::{Cr4, Cr4Flags};
 
 use crate::once::Once;
 use crate::{X86_64, apic, paging, percpu, phys_offset, trap, tsc};
@@ -382,11 +383,17 @@ extern "sysv64" fn ap_main(index: usize) -> ! {
     }
     // SeqCst, pairing with a panic's claim before it reads the count: the
     // panic either counts this CPU or finds the claim in the kernel's entry.
-    // Shootdowns skip this CPU until the count includes it, though it has
-    // used the kernel's tables since the trampoline, so a kernel page
-    // unmapped in between could stay in its TLB. Nothing unmaps one while
-    // kernel::cpu::start runs; an AP started later needs a full flush here.
     RUNNING.fetch_max(index + 1, Ordering::SeqCst);
+    // Shootdowns skipped this CPU until now, though it has used the
+    // kernel's tables since the trampoline, so a kernel page unmapped in
+    // between could still be in its TLB. Turning PGE off flushes all of it,
+    // global entries too, and every unmap after the count reached this CPU
+    // shoots down here. The unmapping CPU's INVLPG, which is serializing,
+    // makes its table write visible before it reads the count.
+    // SAFETY: Global pages only change what the TLB keeps.
+    unsafe { Cr4::update(|flags| flags.remove(Cr4Flags::PAGE_GLOBAL)) };
+    // SAFETY: As above, and every CPU runs with them on.
+    unsafe { Cr4::update(|flags| flags.insert(Cr4Flags::PAGE_GLOBAL)) };
     entry()
 }
 

@@ -90,8 +90,7 @@ static MISNUMBERED: AtomicUsize = AtomicUsize::new(0);
 
 /// Starts the other CPUs, which run threads from then on, and logs each
 /// step as it happens. `kernel::init` calls this once, after the timer and
-/// the logger's drainer. No CPU may unmap a kernel page until this returns:
-/// an AP runs on the kernel's tables before shootdowns count it.
+/// the logger's drainer.
 pub fn start() {
     let mut listed = 0;
     let running = Arch::start_cpus(
