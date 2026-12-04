@@ -284,6 +284,16 @@ fn lint(issue: u32, commits: &[(String, String)]) -> Vec<String> {
                     "is the last commit, so needs a `{refs}` or `{closes}` line"
                 ));
             }
+            let others: Vec<&str> = message
+                .lines()
+                .filter(|line| line.trim_end() != closes)
+                .collect();
+            if let Some(words) = closing(&others.join("\n")) {
+                found.push(format!(
+                    "has {words:?}, which closes an issue, and the last commit may close \
+                     only with `{closes}`"
+                ));
+            }
         } else {
             if !has(&refs) {
                 found.push(format!("needs a `{refs}` line"));
@@ -427,7 +437,7 @@ mod tests {
             commit(&format!("{long}\nNo blank line\n\nRefs #123")),
             commit("Add it\n\nFixes #9\nRefs #123"),
             commit("Add more\n\nFixes: 9a507c6 (\"Short SHA\")\nRefs #7"),
-            commit("Finish\n\nCo-authored-by: someone\nSee #123"),
+            commit("Finish\n\nCo-authored-by: someone\nSee #123\nfixes #9"),
         ];
         assert_eq!(
             lint(123, &series),
@@ -440,6 +450,8 @@ mod tests {
                 "9a507c6e556c needs a `Refs #123` line",
                 "9a507c6e556c has a Co-authored-by trailer",
                 "9a507c6e556c is the last commit, so needs a `Refs #123` or `Closes #123` line",
+                "9a507c6e556c has \"fixes #9\", which closes an issue, and the last commit may \
+                 close only with `Closes #123`",
             ]
         );
     }
