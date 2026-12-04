@@ -148,9 +148,14 @@ enum Command {
     },
     /// Rasterize the console font into lib/console/src/font.
     Font,
-    /// Check the commit checked out; what `commits` runs on each commit.
+    /// Check the commit checked out; what `commits` runs on each commit,
+    /// and with `--full` on the tip.
     #[command(hide = true)]
-    CommitCheck,
+    CommitCheck {
+        /// Run all of `ci`, not only its faster half.
+        #[arg(long)]
+        full: bool,
+    },
     /// Boot a kernel test ELF in QEMU; cargo's runner for `xtask test`.
     #[command(hide = true)]
     QemuTest {
@@ -276,8 +281,12 @@ fn run(command: Command) -> Result<()> {
             report::step("pre-push hook", commits::install_hook)
         }
         // Not in xtask-logs, which `commits` is writing to meanwhile.
-        Command::CommitCheck => {
-            let steps = commits::commit_steps()?;
+        Command::CommitCheck { full } => {
+            let steps = if full {
+                ci::steps()?
+            } else {
+                commits::commit_steps()?
+            };
             let plan = steps.iter().map(|step| step.name.clone()).collect();
             let title = format!("commit {}", commits::head()?);
             report::start(&title, plan, &logs.with_file_name("xtask-commit-logs"))?;

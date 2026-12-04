@@ -5,7 +5,7 @@
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -14,12 +14,12 @@ use thisos_report::Step;
 use crate::cmd::{exec, output};
 use crate::{ci, root};
 
-/// The steps of `cargo xtask commits`: the working tree is clean, the
-/// messages of the commits after `base` pass [`lint`], each of those
-/// commits passes [`commit_steps`], the tip passes all of `ci`, and the
-/// tip goes on record for the pre-push hook.
+/// The steps of `cargo xtask commits`: the working tree is clean, `base`
+/// passes [`check_base`], the messages of the commits after it pass
+/// [`lint`], each of those commits passes [`commit_steps`], the tip passes
+/// all of `ci`, and the tip goes on record for the pre-push hook.
 pub fn steps(base: &str) -> Result<Vec<Step>> {
-    let mut steps = vec![
+    Ok(vec![
         Step::new("working tree", || {
             let status = output(git().args(["status", "--porcelain"]))?;
             ensure!(
@@ -28,6 +28,10 @@ pub fn steps(base: &str) -> Result<Vec<Step>> {
                  no commit has; commit or stash them:\n{status}"
             );
             Ok(())
+        }),
+        Step::new("base", {
+            let base = base.to_owned();
+            move || check_base(root(), &base)
         }),
         Step::new("messages", {
             let base = base.to_owned();
@@ -47,8 +51,7 @@ pub fn steps(base: &str) -> Result<Vec<Step>> {
             move || {
                 exec(
                     git()
-                        // cargo and rustup pin this run's toolchain in
-                        // these; without them each commit builds with the
+                        // As in own_cargo: each commit builds with the
                         // toolchain its own rust-toolchain.toml names.
                         .env_remove("CARGO")
                         .env_remove("RUSTUP_TOOLCHAIN")
@@ -69,16 +72,61 @@ pub fn steps(base: &str) -> Result<Vec<Step>> {
                 )
             }
         }),
-    ];
-    steps.extend(ci::steps()?);
-    steps.push(Step::new("pass record", || {
-        let tip = output(git().args(["rev-parse", "HEAD"]))?;
-        let dir = passed()?;
-        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let record = dir.join(tip.trim());
-        fs::write(&record, "").with_context(|| format!("writing {}", record.display()))
-    }));
-    Ok(steps)
+        // A child, so that the tip's own xtask runs the tip's checks, as
+        // the rebase may have changed it since this one started.
+        Step::new("all of ci on the tip", || {
+            exec(
+                own_cargo()
+                    .current_dir(root())
+                    .args(["xtask", "commit-check", "--full"]),
+            )
+        }),
+        Step::new("pass record", || {
+            let tip = output(git().args(["rev-parse", "HEAD"]))?;
+            let dir = passed(root())?;
+            fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+            let record = dir.join(tip.trim());
+            fs::write(&record, "").with_context(|| format!("writing {}", record.display()))
+        }),
+    ])
+}
+
+/// Fails unless the repository at `repo` has `base` in `origin/main`, or
+/// `commits` passed `base` itself, as it does a branch that another builds
+/// on. Either way every commit since `origin/main` has been checked.
+fn check_base(repo: &Path, base: &str) -> Result<()> {
+    let sha = output(
+        git_in(repo)
+            .args(["rev-parse", "--verify"])
+            .arg(format!("{base}^{{commit}}")),
+    )?;
+    let out = git_in(repo)
+        .args(["merge-base", "--is-ancestor", base, "origin/main"])
+        .output()
+        .context("running git merge-base")?;
+    match out.status.code() {
+        Some(0) => return Ok(()),
+        Some(1) => {}
+        _ => bail!(
+            "git merge-base --is-ancestor {base} origin/main failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+    ensure!(
+        passed(repo)?.join(sha.trim()).exists(),
+        "origin/main doesn't contain {base}, and `cargo xtask commits` hasn't \
+         passed it, so the commits between them would go unchecked; run it on \
+         {base}'s branch first"
+    );
+    Ok(())
+}
+
+/// cargo as a commit's own `rust-toolchain.toml` picks it. cargo and rustup
+/// pin this run's toolchain in these variables.
+fn own_cargo() -> Command {
+    let mut cmd = Command::new("cargo");
+    cmd.env_remove("CARGO").env_remove("RUSTUP_TOOLCHAIN");
+    cmd
 }
 
 /// The steps of `ci` that check one commit of a series in minutes: banned
@@ -146,14 +194,15 @@ exit $status
 /// Where `commits` records the tips it passed, a file per SHA: Git's common
 /// directory, which every worktree of the clone shares, as it shares the
 /// hook.
-fn passed() -> Result<PathBuf> {
-    let common = output(git().args(["rev-parse", "--path-format=absolute", "--git-common-dir"]))?;
+fn passed(repo: &Path) -> Result<PathBuf> {
+    let common =
+        output(git_in(repo).args(["rev-parse", "--path-format=absolute", "--git-common-dir"]))?;
     Ok(PathBuf::from(common.trim()).join("xtask-commits"))
 }
 
 /// Forgets every tip `commits` passed.
 pub fn forget() -> Result<()> {
-    let dir = passed()?;
+    let dir = passed(root())?;
     match fs::remove_dir_all(&dir) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => {
             Err(e).with_context(|| format!("removing {}", dir.display()))
@@ -163,8 +212,12 @@ pub fn forget() -> Result<()> {
 }
 
 fn git() -> Command {
+    git_in(root())
+}
+
+fn git_in(repo: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.current_dir(root());
+    cmd.current_dir(repo);
     cmd
 }
 
@@ -279,6 +332,68 @@ fn closing(message: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::build;
+
+    /// An empty repository at `target/xtask-test-git/<name>`, made afresh.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = build::target_dir()
+            .unwrap()
+            .join("xtask-test-git")
+            .join(name);
+        match fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                panic!("removing {}: {e}", dir.display());
+            }
+            _ => {}
+        }
+        fs::create_dir_all(&dir).unwrap();
+        run(&dir, &["init", "-q", "-b", "main"]);
+        dir
+    }
+
+    /// Runs git in `dir` without the user's config, whose signing and hooks
+    /// a test mustn't use, and returns its output.
+    fn run(dir: &Path, args: &[&str]) -> String {
+        let out = git_in(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn commit_in(repo: &Path, subject: &str) -> String {
+        run(repo, &["commit", "-q", "--allow-empty", "-m", subject]);
+        run(repo, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn a_base_is_in_main_or_passed_on_its_own() {
+        let repo = scratch("base");
+        commit_in(&repo, "Land");
+        run(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let stacked = commit_in(&repo, "Stack");
+        assert!(check_base(&repo, "origin/main").is_ok());
+        assert!(check_base(&repo, "HEAD~1").is_ok());
+        let refused = check_base(&repo, "HEAD").unwrap_err().to_string();
+        assert!(refused.contains("hasn't passed it"), "{refused}");
+        let records = passed(&repo).unwrap();
+        fs::create_dir_all(&records).unwrap();
+        fs::write(records.join(stacked), "").unwrap();
+        assert!(check_base(&repo, "HEAD").is_ok());
+    }
 
     fn commit(message: &str) -> (String, String) {
         (
