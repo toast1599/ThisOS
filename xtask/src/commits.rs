@@ -45,12 +45,6 @@ pub fn steps(base: &str) -> Result<Vec<Step>> {
         Step::new("each commit", {
             let base = base.to_owned();
             move || {
-                let xtask = std::env::current_exe().context("finding the xtask executable")?;
-                let xtask = xtask.to_str().context("the xtask path isn't UTF-8")?;
-                ensure!(
-                    !xtask.contains('\''),
-                    "git runs the check through sh, and the xtask path {xtask:?} has a quote"
-                );
                 exec(
                     git()
                         // cargo and rustup pin this run's toolchain in
@@ -58,8 +52,14 @@ pub fn steps(base: &str) -> Result<Vec<Step>> {
                         // toolchain its own rust-toolchain.toml names.
                         .env_remove("CARGO")
                         .env_remove("RUSTUP_TOOLCHAIN")
-                        .args(["rebase", "--reschedule-failed-exec", "--exec"])
-                        .arg(format!("'{xtask}' commit-check"))
+                        // Each commit's own xtask, so that a commit that
+                        // changes the checks is checked by its own.
+                        .args([
+                            "rebase",
+                            "--reschedule-failed-exec",
+                            "--exec",
+                            "cargo xtask commit-check",
+                        ])
                         .arg(&base),
                 )
                 .context(
