@@ -739,11 +739,13 @@ mod tests {
         let on = Arc::clone(&spinner);
         let handle = scope.spawn(move || {
             running::<Host>(9);
-            on.store(Host::cpu(), Ordering::Relaxed);
+            // Release, so that the reader sees the slot's counter reset, not
+            // a read by the slot's last thread.
+            on.store(Host::cpu(), Ordering::Release);
             drop(lock.lock());
         });
         loop {
-            let cpu = spinner.load(Ordering::Relaxed);
+            let cpu = spinner.load(Ordering::Acquire);
             assert!(!handle.is_finished(), "the spinner stopped within 2 s");
             if cpu != NOBODY && host::read_on(cpu) >= 2 * host::HZ {
                 return (cpu, handle);
@@ -802,7 +804,9 @@ mod tests {
             let left = switch_held::<Host>(&Saved::default());
             drop(guard);
             running::<Host>(4);
-            spinner.store(Host::cpu(), Ordering::Relaxed);
+            // Release, so that the reader sees the slot's counter reset, not
+            // a read by the slot's last thread.
+            spinner.store(Host::cpu(), Ordering::Release);
             let text = std::panic::catch_unwind(|| drop(LOCK.lock()))
                 .map_err(panic_text)
                 .unwrap_err();
@@ -815,7 +819,7 @@ mod tests {
             text
         });
         while !handle.is_finished() {
-            let cpu = on.load(Ordering::Relaxed);
+            let cpu = on.load(Ordering::Acquire);
             assert!(
                 cpu == NOBODY || host::read_on(cpu) < 2 * host::HZ,
                 "the spin went on past 2 s"
