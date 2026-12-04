@@ -149,16 +149,21 @@ pub fn head() -> Result<String> {
 }
 
 /// Writes the pre-push hook, which refuses to push a branch unless
-/// `commits` passed its tip, unless the clone already has another one.
+/// `commits` passed its tip, over any older one xtask wrote.
 pub fn install_hook() -> Result<()> {
     let path = output(git().args(["rev-parse", "--git-path", "hooks/pre-push"]))?;
-    let path = root().join(path.trim());
-    match fs::read_to_string(&path) {
-        Ok(old) if old != HOOK => bail!(
+    write_hook(&root().join(path.trim()))
+}
+
+/// Writes [`HOOK`] to `path`, unless a hook without its marker line is
+/// there.
+fn write_hook(path: &Path) -> Result<()> {
+    match fs::read_to_string(path) {
+        Ok(old) if old.lines().nth(1) != HOOK.lines().nth(1) => bail!(
             "{} is a pre-push hook xtask didn't write; move it aside first",
             path.display()
         ),
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
             return Err(e).with_context(|| format!("reading {}", path.display()));
         }
         _ => {}
@@ -166,25 +171,31 @@ pub fn install_hook() -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    fs::write(&path, HOOK).with_context(|| format!("writing {}", path.display()))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+    fs::write(path, HOOK).with_context(|| format!("writing {}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
         .with_context(|| format!("making {} executable", path.display()))
 }
 
-/// The pre-push hook. Git gives it a line per ref pushed; a deleted ref
-/// has `(delete)` for its local ref, and tags don't need a check. It finds
-/// the records as [`passed`] does, from whichever worktree is pushing.
+/// The pre-push hook. Git gives it a line per ref pushed. It checks what
+/// would land on a remote branch by the remote ref, as the local side may
+/// be `HEAD` or a SHA, and lets tags and deletions, whose local SHA is all
+/// zeros, through. It finds the records as [`passed`] does, from whichever
+/// worktree is pushing. [`write_hook`] knows it by its second line.
 const HOOK: &str = r#"#!/bin/sh
 # Written by `cargo xtask hooks`.
 passed="$(git rev-parse --path-format=absolute --git-common-dir)/xtask-commits" || exit 1
 status=0
 while read -r local_ref local_sha remote_ref remote_sha; do
-    case $local_ref in
+    case $remote_ref in
     refs/heads/*) ;;
     *) continue ;;
     esac
+    case $local_sha in
+    *[!0]*) ;;
+    *) continue ;;
+    esac
     if [ ! -e "$passed/$local_sha" ]; then
-        echo "pre-push: \`cargo xtask commits\` hasn't passed ${local_ref#refs/heads/} at $local_sha" >&2
+        echo "pre-push: \`cargo xtask commits\` hasn't passed $local_sha, pushed to ${remote_ref#refs/heads/}" >&2
         status=1
     fi
 done
@@ -364,24 +375,26 @@ mod tests {
     /// Runs git in `dir` without the user's config, whose signing and hooks
     /// a test mustn't use, and returns its output.
     fn run(dir: &Path, args: &[&str]) -> String {
-        let out = git_in(dir)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .args([
-                "-c",
-                "user.name=test",
-                "-c",
-                "user.email=test@example.invalid",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
+        let out = test_git(dir).args(args).output().unwrap();
         assert!(
             out.status.success(),
             "git {args:?}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn test_git(dir: &Path) -> Command {
+        let mut cmd = git_in(dir);
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+            ]);
+        cmd
     }
 
     fn commit_in(repo: &Path, subject: &str) -> String {
@@ -403,6 +416,56 @@ mod tests {
         fs::create_dir_all(&records).unwrap();
         fs::write(records.join(stacked), "").unwrap();
         assert!(check_base(&repo, "HEAD").is_ok());
+    }
+
+    fn hook_path(repo: &Path) -> PathBuf {
+        repo.join(run(repo, &["rev-parse", "--git-path", "hooks/pre-push"]))
+    }
+
+    #[test]
+    fn the_hook_checks_whatever_lands_on_a_branch() {
+        let repo = scratch("hook");
+        write_hook(&hook_path(&repo)).unwrap();
+        let remote = repo.join("remote.git");
+        run(&repo, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        let pushes = |spec: &str| {
+            test_git(&repo)
+                .args(["push", "-q", remote.to_str().unwrap(), spec])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        let tip = commit_in(&repo, "Unchecked");
+        assert!(!pushes("main"));
+        assert!(!pushes("HEAD:main"));
+        assert!(!pushes(&format!("{tip}:refs/heads/main")));
+        run(&repo, &["tag", "v1"]);
+        assert!(pushes("refs/tags/v1"));
+        let records = passed(&repo).unwrap();
+        fs::create_dir_all(&records).unwrap();
+        fs::write(records.join(&tip), "").unwrap();
+        assert!(pushes("HEAD:main"));
+        assert!(pushes("HEAD:other"));
+        commit_in(&repo, "Unchecked too");
+        assert!(pushes(":other"));
+        assert!(!pushes("HEAD:main"));
+    }
+
+    #[test]
+    fn the_hook_replaces_only_its_own() {
+        let repo = scratch("hook-install");
+        let path = hook_path(&repo);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let older = "#!/bin/sh\n# Written by `cargo xtask hooks`.\nexit 0\n";
+        fs::write(&path, older).unwrap();
+        write_hook(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), HOOK);
+        let foreign = "#!/bin/sh\nexit 0\n";
+        fs::write(&path, foreign).unwrap();
+        let refused = write_hook(&path).unwrap_err().to_string();
+        assert!(refused.contains("xtask didn't write"), "{refused}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
     }
 
     fn commit(message: &str) -> (String, String) {
