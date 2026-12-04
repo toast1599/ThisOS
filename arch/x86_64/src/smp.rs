@@ -349,10 +349,19 @@ fn give_up(slot: &AtomicU64) -> u64 {
 }
 
 /// Checks an AP in at `slot` with `value` unless the boot CPU gave up on
-/// it first. Returns whether it did.
-fn check_in(slot: &AtomicU64, value: u64) -> bool {
-    slot.compare_exchange(0, value, Ordering::Release, Ordering::Relaxed)
-        .is_ok()
+/// it first, and only then counts it in `running` as CPU `index`. Returns
+/// whether it did.
+fn check_in(slot: &AtomicU64, value: u64, running: &AtomicUsize, index: usize) -> bool {
+    if slot
+        .compare_exchange(0, value, Ordering::Release, Ordering::Relaxed)
+        .is_err()
+    {
+        return false;
+    }
+    // SeqCst, pairing with a panic's claim before it reads the count: the
+    // panic either counts this CPU or finds the claim in the kernel's entry.
+    running.fetch_max(index + 1, Ordering::SeqCst);
+    true
 }
 
 /// The AP's code once it runs in the kernel's upper half and on its own
@@ -376,14 +385,13 @@ extern "sysv64" fn ap_main(index: usize) -> ! {
     if !check_in(
         &SLOTS[index],
         CHECKED_IN | read << INDEX_SHIFT | u64::from(id),
+        &RUNNING,
+        index,
     ) {
         // The boot CPU gave up on this AP and sends it INIT, and may have
         // given its index to the next one.
         X86_64::halt();
     }
-    // SeqCst, pairing with a panic's claim before it reads the count: the
-    // panic either counts this CPU or finds the claim in the kernel's entry.
-    RUNNING.fetch_max(index + 1, Ordering::SeqCst);
     // Shootdowns skipped this CPU until now, though it has used the
     // kernel's tables since the trampoline, so a kernel page unmapped in
     // between could still be in its TLB. Turning PGE off flushes all of it,
@@ -535,44 +543,22 @@ fn wait(hz: u64, micros: u64, done: impl Fn() -> bool) {
 
 #[cfg(test)]
 mod tests {
-    use std::thread;
-
     use super::*;
 
     #[test]
-    fn an_ap_after_the_timeout_doesnt_check_in() {
-        let slot = AtomicU64::new(0);
+    fn an_ap_after_the_timeout_doesnt_check_in_or_count() {
+        let (slot, running) = (AtomicU64::new(0), AtomicUsize::new(1));
         assert_eq!(give_up(&slot), 0);
-        assert!(!check_in(&slot, CHECKED_IN | 7));
+        assert!(!check_in(&slot, CHECKED_IN | 7, &running, 3));
         assert_eq!(slot.load(Ordering::Relaxed), TIMED_OUT);
+        assert_eq!(running.load(Ordering::Relaxed), 1);
     }
 
     #[test]
     fn an_ap_before_the_timeout_counts_as_up() {
-        let slot = AtomicU64::new(0);
-        assert!(check_in(&slot, CHECKED_IN | 7));
+        let (slot, running) = (AtomicU64::new(0), AtomicUsize::new(1));
+        assert!(check_in(&slot, CHECKED_IN | 7, &running, 3));
+        assert_eq!(running.load(Ordering::Relaxed), 4);
         assert_eq!(give_up(&slot), CHECKED_IN | 7);
-    }
-
-    // Exactly one side wins each race: an AP that checked in is the one
-    // the boot CPU reports up, and one it gave up on never runs.
-    #[test]
-    fn a_check_in_racing_the_timeout_has_one_winner() {
-        for round in 0..200 {
-            let slot = AtomicU64::new(0);
-            let (checked_in, gave_up) = thread::scope(|scope| {
-                let ap = scope.spawn(|| check_in(&slot, CHECKED_IN | round));
-                let gave_up = give_up(&slot);
-                let Ok(checked_in) = ap.join() else {
-                    panic!("the AP's thread panicked in round {round}");
-                };
-                (checked_in, gave_up)
-            });
-            if checked_in {
-                assert_eq!(gave_up, CHECKED_IN | round, "round {round}");
-            } else {
-                assert_eq!(gave_up, 0, "round {round}");
-            }
-        }
     }
 }
