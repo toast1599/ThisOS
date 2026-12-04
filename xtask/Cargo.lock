@@ -841,11 +841,11 @@ dependencies = [
 
 [[package]]
 name = "thisos-frames"
-version = "0.0.0"
+version = "0.4.0"
 
 [[package]]
 name = "thisos-hal"
-version = "0.0.0"
+version = "0.4.0"
 dependencies = [
  "thisos-frames",
 ]
@@ -862,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "thisos-ustar"
-version = "0.0.0"
+version = "0.4.0"
 
 [[package]]
 name = "ttf-parser"

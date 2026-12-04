@@ -95,15 +95,15 @@ dependencies = [
 
 [[package]]
 name = "thisos-abi"
-version = "0.0.0"
+version = "0.4.0"
 
 [[package]]
 name = "thisos-acpi"
-version = "0.0.0"
+version = "0.4.0"
 
 [[package]]
 name = "thisos-arch-aarch64"
-version = "0.0.0"
+version = "0.4.0"
 dependencies = [
  "aarch64-cpu",
  "limine",
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "thisos-arch-x86_64"
-version = "0.0.0"
+version = "0.4.0"
 dependencies = [
  "bootloader_api",
  "spin",
@@ -138,68 +138,68 @@ dependencies = [
 
 [[package]]
 name = "thisos-channels"
-version = "0.0.0"
+version = "0.4.0"
 dependencies = [
  "thisos-abi",
 ]
 
 [[package]]
 name = "thisos-checks"
-version = "0.0.0"
+version = "0.4.0"
 dependencies = [
  "thisos-rt",
 ]
 
 [[package]]
 name = "thisos-console"
-version = "0.0.0"
+version = "0.4.0"
 dependencies = [
  "thisos-hal",
 ]
 
 [[package]]
 name = "thisos-elf"
-version = "0.0.0"
+version = "0.4.0"
 
 [[package]]
 name = "thisos-fault"
-version = "0.0.0"
+version = "0.4.0"
 dependencies = [
  "thisos-rt",
 ]
 
 [[package]]
 name = "thisos-fdt"
-version = "0.0.0"
+version = "0.4.0"
 
 [[package]]
 name = "thisos-frames"
-version = "0.0.0"
+version = "0.4.0"
 
 [[package]]
 name = "thisos-hal"
-version = "0.0.0"
+version = "0.4.0"
 dependencies = [
  "thisos-frames",
 ]
 
 [[package]]
 name = "thisos-handles"
-version = "0.0.0"
+version = "0.4.0"
 dependencies = [
  "thisos-abi",
 ]
 
 [[package]]
 name = "thisos-hello"
-version = "0.0.0"
+version = "0.4.0"
 dependencies = [
  "thisos-rt",
 ]
 
 [[package]]
 name = "thisos-init"
-version = "0.0.0"
+version = "0.4.0"
 dependencies = [
  "thisos-elf",
  "thisos-rt",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "thisos-kernel"
-version = "0.0.0"
+version = "0.4.0"
 dependencies = [
  "log",
  "spin",
@@ -229,32 +229,32 @@ dependencies = [
 
 [[package]]
 name = "thisos-locks"
-version = "0.0.0"
+version = "0.4.0"
 dependencies = [
  "spin",
 ]
 
 [[package]]
 name = "thisos-logring"
-version = "0.0.0"
+version = "0.4.0"
 
 [[package]]
 name = "thisos-ping"
-version = "0.0.0"
+version = "0.4.0"
 dependencies = [
  "thisos-rt",
 ]
 
 [[package]]
 name = "thisos-pong"
-version = "0.0.0"
+version = "0.4.0"
 dependencies = [
  "thisos-rt",
 ]
 
 [[package]]
 name = "thisos-regions"
-version = "0.0.0"
+version = "0.4.0"
 dependencies = [
  "thisos-abi",
  "thisos-hal",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "thisos-rt"
-version = "0.0.0"
+version = "0.4.0"
 dependencies = [
  "spin",
  "talc",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "thisos-ustar"
-version = "0.0.0"
+version = "0.4.0"
 
 [[package]]
 name = "tock-registers"
