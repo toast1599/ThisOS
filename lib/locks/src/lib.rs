@@ -25,10 +25,9 @@
 //! Spinning for a lock longer than a second panics in every build, naming
 //! the lock, the spinning CPU and thread, and the holder. The second counts
 //! only while both the spinner and a recorded holder run, a holder that
-//! left the spinner's own CPU counting as running, and the big
-//! kernel lock, [`Rank::BIG`], has none. A spin past 10 ms
-//! calls the hook set with [`on_long_spin`] once, so the kernel can show
-//! the wait before the panic.
+//! left the spinner's own CPU counting as running. A spin past 10 ms calls
+//! the hook set with [`on_long_spin`] once, so the kernel can show the wait
+//! before the panic.
 //!
 //! The [`Platform`] gives the CPU's index, a counter and its rate, and a
 //! way to keep interrupts off while the scheduler swaps lists. The `host`
@@ -401,8 +400,7 @@ impl<T, P: Platform> Lock<T, P> {
     /// Takes the lock, spinning until it's free. Panics in debug builds if
     /// a lock of this rank or above is held, when [`MAX_HELD`] are held,
     /// and after spinning for a second while both this thread and the
-    /// holder ran, or the holder waited to get this CPU back, unless the
-    /// lock is [`Rank::BIG`].
+    /// holder ran, or the holder waited to get this CPU back.
     pub fn lock(&self) -> Guard<'_, T, P> {
         if cfg!(debug_assertions) {
             self.check_order(&CPUS[P::cpu()]);
@@ -466,11 +464,8 @@ impl<T, P: Platform> Lock<T, P> {
     // counts as running, though: it gets the CPU back only once this thread
     // leaves it, which the gap between two reads shows, and a spin that
     // can't leave, with interrupts off, never ends. The kernel panics when
-    // a thread parks or exits holding a lock instead. BIG has no limit: it
-    // is taken with nothing else held, and its holder gives it up around
-    // every park, so a holder that never lets go is stuck on another lock,
-    // whose own limit fires, or runs a syscall that long. A thread stays on
-    // one CPU.
+    // a thread parks or exits holding a lock instead. A thread stays on one
+    // CPU.
     fn spin(&self) -> spin::MutexGuard<'_, T> {
         let cpu = P::cpu();
         CPUS[cpu]
@@ -504,7 +499,7 @@ impl<T, P: Platform> Lock<T, P> {
                     hook(cpu);
                 }
             }
-            if now.wrapping_sub(started) >= hz && self.rank != Rank::BIG {
+            if now.wrapping_sub(started) >= hz {
                 self.stuck(cpu);
             }
         }
@@ -836,16 +831,39 @@ mod tests {
         );
     }
 
+    // A spin that never ends would keep the test waiting, so the test fails
+    // once the spinner's counter passes 2 s and leaves it spinning.
     #[test]
-    fn a_spin_on_the_big_lock_has_no_limit() {
-        let big = TestLock::new(Rank::BIG, 0);
-        running::<Host>(3);
-        let held = big.lock();
-        thread::scope(|scope| {
-            let (_, spinner) = spin_two_seconds(scope, &big);
-            drop(held);
-            spinner.join().unwrap();
+    fn a_spin_on_the_big_lock_has_the_limit() {
+        static BIG: TestLock = TestLock::new(Rank::BIG, 0);
+        let on = Arc::new(AtomicUsize::new(NOBODY));
+        let spinner = Arc::clone(&on);
+        running::<Host>(7);
+        let _held = BIG.lock();
+        let handle = thread::spawn(move || {
+            running::<Host>(9);
+            // Release, so that the reader sees the slot's counter reset, not
+            // a read by the slot's last thread.
+            spinner.store(Host::cpu(), Ordering::Release);
+            drop(BIG.lock());
         });
+        while !handle.is_finished() {
+            let cpu = on.load(Ordering::Acquire);
+            assert!(
+                cpu == NOBODY || host::read_on(cpu) < 2 * host::HZ,
+                "the spin went on past 2 s"
+            );
+            thread::yield_now();
+        }
+        let text = handle.join().map_err(panic_text).unwrap_err();
+        let (spinner, holder) = (on.load(Ordering::Relaxed), Host::cpu());
+        assert_eq!(
+            text,
+            std::format!(
+                "spun 1 s for BIG (5) on CPU {spinner}, thread 9 holding []; \
+                 held by CPU {holder} thread 7, which holds [BIG]"
+            )
+        );
     }
 
     #[test]
