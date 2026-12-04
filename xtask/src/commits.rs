@@ -12,12 +12,14 @@ use anyhow::{Context, Result, bail, ensure};
 use thisos_report::Step;
 
 use crate::cmd::{exec, output};
+use crate::scope::Scope;
 use crate::{ci, root};
 
 /// The steps of `cargo xtask commits`: the working tree is clean, `base`
 /// passes [`check_base`], the messages of the commits after it pass
-/// [`lint`], each of those commits passes [`commit_steps`], the tip passes
-/// all of `ci`, and the tip goes on record for the pre-push hook.
+/// [`lint`], each of those commits passes [`commit_steps`] for its own
+/// changes, the tip passes all of `ci` that the branch's changes need, and
+/// the tip goes on record for the pre-push hook.
 pub fn steps(base: &str) -> Result<Vec<Step>> {
     Ok(vec![
         Step::new("working tree", || {
@@ -74,12 +76,16 @@ pub fn steps(base: &str) -> Result<Vec<Step>> {
         }),
         // A child, so that the tip's own xtask runs the tip's checks, as
         // the rebase may have changed it since this one started.
-        Step::new("all of ci on the tip", || {
-            exec(
-                own_cargo()
-                    .current_dir(root())
-                    .args(["xtask", "commit-check", "--full"]),
-            )
+        Step::new("all of ci on the tip", {
+            let base = base.to_owned();
+            move || {
+                exec(own_cargo().current_dir(root()).args([
+                    "xtask",
+                    "commit-check",
+                    "--base",
+                    &base,
+                ]))
+            }
         }),
         Step::new("pass record", || {
             let tip = output(git().args(["rev-parse", "HEAD"]))?;
@@ -129,11 +135,11 @@ fn own_cargo() -> Command {
     cmd
 }
 
-/// The steps of `ci` that check one commit of a series in minutes: banned
-/// patterns, rustfmt, clippy, host tests and the image builds, leaving the
-/// QEMU tests, Miri and `cargo deny` to the tip.
-pub fn commit_steps() -> Result<Vec<Step>> {
-    let mut steps = ci::steps()?;
+/// The steps of `ci` that `scope` needs and that check one commit of a
+/// series in minutes: banned patterns, rustfmt, clippy, host tests and the
+/// image builds, leaving the QEMU tests, Miri and `cargo deny` to the tip.
+pub fn commit_steps(scope: &Scope) -> Result<Vec<Step>> {
+    let mut steps = ci::steps(scope)?;
     steps.retain(|step| match &step.name.group {
         Some(group) => ["rustfmt", "clippy", "host tests", "build"].contains(&group.as_str()),
         None => step.name.item == "banned patterns",
@@ -222,7 +228,7 @@ pub fn forget() -> Result<()> {
     }
 }
 
-fn git() -> Command {
+pub fn git() -> Command {
     git_in(root())
 }
 
@@ -581,7 +587,7 @@ mod tests {
     /// A renamed group in `ci` would drop out of the check silently.
     #[test]
     fn a_commit_gets_every_fast_check_and_no_slow_one() {
-        let names: Vec<String> = commit_steps()
+        let names: Vec<String> = commit_steps(&Scope::full())
             .unwrap()
             .iter()
             .map(|step| step.name.full())

@@ -41,5 +41,5 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm
       # A warm run takes 3-5 minutes. Without an exact cache hit both
       # workspaces, Miri's sysroot, OVMF and Limine come in from scratch.
-      - run: cargo xtask ci
+      - run: cargo xtask ci --full
         timeout-minutes: ${{ steps.cache.outputs.cache-hit == 'true' && 15 || 45 }}

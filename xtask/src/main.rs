@@ -10,6 +10,7 @@ mod limine;
 mod lsblk;
 mod qemu;
 mod ramdisk;
+mod scope;
 mod stress;
 mod test;
 
@@ -21,6 +22,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use thisos_report::{self as report, Mode, Name, Settings};
 
 use crate::build::{Arch, Kernel};
+use crate::scope::Scope;
 
 /// Build, run and test tasks for ThisOS.
 #[derive(Parser)]
@@ -122,11 +124,20 @@ enum Command {
         #[arg(long)]
         tcg: bool,
     },
-    /// Run locally everything CI runs.
-    Ci,
+    /// Run locally what CI runs on a branch: the checks that the changes
+    /// since the base need, committed or not.
+    Ci {
+        /// The changes since where HEAD forks from this are checked.
+        #[arg(long, default_value = "origin/main")]
+        base: String,
+        /// Run every check, whatever changed, as CI's scheduled runs do.
+        #[arg(long, conflicts_with = "base")]
+        full: bool,
+    },
     /// Check each commit after the base on its own with the faster half of
-    /// `ci`, then the tip with all of it, and record the tip as passed for
-    /// the pre-push hook.
+    /// the checks its changes need, then the tip with all the checks the
+    /// branch's changes need, and record the tip as passed for the pre-push
+    /// hook.
     Commits {
         /// The commit the branch starts from; the ones after it are checked.
         #[arg(long, default_value = "origin/main")]
@@ -149,12 +160,13 @@ enum Command {
     /// Rasterize the console font into lib/console/src/font.
     Font,
     /// Check the commit checked out; what `commits` runs on each commit,
-    /// and with `--full` on the tip.
+    /// and with `--base` on the tip.
     #[command(hide = true)]
     CommitCheck {
-        /// Run all of `ci`, not only its faster half.
+        /// Run all of `ci` that the changes since this need, not only the
+        /// faster half that the commit's own changes need.
         #[arg(long)]
-        full: bool,
+        base: Option<String>,
     },
     /// Boot a kernel test ELF in QEMU; cargo's runner for `xtask test`.
     #[command(hide = true)]
@@ -264,10 +276,16 @@ fn run(command: Command) -> Result<()> {
             report::start("stress", plan, &logs)?;
             report::all(steps)
         }
-        Command::Ci => {
-            let steps = ci::steps()?;
+        Command::Ci { base, full } => {
+            let scope = if full {
+                Scope::full()
+            } else {
+                Scope::since(&base)?
+            };
+            let steps = ci::steps(&scope)?;
             let plan = steps.iter().map(|step| step.name.clone()).collect();
             report::start("ci", plan, &logs)?;
+            report::println(scope.summary());
             report::all(steps)
         }
         Command::Commits { base } => {
@@ -281,15 +299,23 @@ fn run(command: Command) -> Result<()> {
             report::step("pre-push hook", commits::install_hook)
         }
         // Not in xtask-logs, which `commits` is writing to meanwhile.
-        Command::CommitCheck { full } => {
-            let steps = if full {
-                ci::steps()?
-            } else {
-                commits::commit_steps()?
+        Command::CommitCheck { base } => {
+            let (scope, steps) = match base {
+                Some(base) => {
+                    let scope = Scope::since(&base)?;
+                    let steps = ci::steps(&scope)?;
+                    (scope, steps)
+                }
+                None => {
+                    let scope = Scope::since("HEAD^")?;
+                    let steps = commits::commit_steps(&scope)?;
+                    (scope, steps)
+                }
             };
             let plan = steps.iter().map(|step| step.name.clone()).collect();
             let title = format!("commit {}", commits::head()?);
             report::start(&title, plan, &logs.with_file_name("xtask-commit-logs"))?;
+            report::println(scope.summary());
             report::all(steps)
         }
         Command::Clean { all, summary } => {

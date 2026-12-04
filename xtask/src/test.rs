@@ -14,19 +14,21 @@ use crate::root;
 /// both arch crates, then the kernel's tests for `arch` in QEMU on `cpus`
 /// CPUs, a step each, under TCG even where KVM is usable if `tcg`.
 pub fn steps(arch: Arch, cpus: u32, tcg: bool) -> Result<Vec<Step>> {
-    let mut steps = Vec::new();
-    for manifest in libs()? {
-        steps.push(Step::new(
-            Name::grouped("host tests", crate_dir(&manifest)),
-            move || {
-                exec(on_host(
-                    cargo().arg("test").arg("--manifest-path").arg(&manifest),
-                ))
-            },
-        ));
-    }
+    let mut steps: Vec<Step> = libs()?.into_iter().map(host_step).collect();
     steps.push(qemu_step(arch, cpus, tcg));
     Ok(steps)
+}
+
+/// The host tests of the crate whose manifest is `manifest`, as a step.
+pub fn host_step(manifest: PathBuf) -> Step {
+    Step::new(
+        Name::grouped("host tests", crate_dir(&manifest)),
+        move || {
+            exec(on_host(
+                cargo().arg("test").arg("--manifest-path").arg(&manifest),
+            ))
+        },
+    )
 }
 
 /// The kernel's tests for `arch` in QEMU on `cpus` CPUs, under TCG even

@@ -1,5 +1,6 @@
 //! Running locally everything CI runs.
 
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
@@ -8,15 +9,16 @@ use thisos_report::{Name, Stdout, Step};
 
 use crate::build::{self, Arch, Kernel};
 use crate::cmd::{cargo, exec, on_host, output, show};
+use crate::scope::{KERNEL, Scope};
 use crate::{banned, ramdisk, test};
 
-/// The checks in CI's order, a step each, which stop at the first that
-/// fails.
-pub fn steps() -> Result<Vec<Step>> {
-    let mut steps = vec![
-        // Checked first, so a missing tool fails before minutes of other
-        // checks.
-        Step::new("cargo deny installed", || {
+/// The checks in CI's order that `scope` needs, a step each, which stop at
+/// the first that fails.
+pub fn steps(scope: &Scope) -> Result<Vec<Step>> {
+    let mut steps = Vec::new();
+    // Checked first, so a missing tool fails before minutes of other checks.
+    if scope.deny_root() || scope.deny_xtask() {
+        steps.push(Step::new("cargo deny installed", || {
             ensure!(
                 cargo()
                     .args(["deny", "--version"])
@@ -27,12 +29,18 @@ pub fn steps() -> Result<Vec<Step>> {
                 "cargo deny isn't installed; install it with `cargo install cargo-deny --locked`"
             );
             Ok(())
-        }),
-        Step::new("banned patterns", banned::check),
-        Step::new(Name::grouped("rustfmt", "root"), || {
+        }));
+    }
+    if scope.root() || scope.xtask() {
+        steps.push(Step::new("banned patterns", banned::check));
+    }
+    if scope.root() {
+        steps.push(Step::new(Name::grouped("rustfmt", "root"), || {
             exec(cargo().args(["fmt", "--all", "--check"]))
-        }),
-        Step::new(Name::grouped("rustfmt", "xtask"), || {
+        }));
+    }
+    if scope.xtask() {
+        steps.push(Step::new(Name::grouped("rustfmt", "xtask"), || {
             exec(cargo().args([
                 "fmt",
                 "--manifest-path",
@@ -40,47 +48,71 @@ pub fn steps() -> Result<Vec<Step>> {
                 "--all",
                 "--check",
             ]))
-        }),
-        // The aarch64 arch crate's assembly doesn't build for x86_64; it
-        // gets its own passes below.
-        Step::new(Name::grouped("clippy", "x86_64"), || {
-            clippy(cargo().args(["clippy", "--workspace", "--exclude", "thisos-arch-aarch64"]))
-        }),
-        // Not --workspace --all-targets: that builds thisos-console's tests,
-        // which need std, for x86_64-unknown-none.
-        Step::new(Name::grouped("clippy", "x86_64 kernel tests"), || {
-            clippy(cargo().args(["clippy", "-p", "thisos-kernel", "--tests"]))
-        }),
-        // The user crates have aarch64-only code too, which the x86_64 pass
-        // above never compiles.
-        Step::new(Name::grouped("clippy", "aarch64"), || {
+        }));
+    }
+    // The aarch64 arch crate's assembly doesn't build for x86_64; it gets
+    // its own passes below.
+    let x86_64: Option<Vec<String>> = scope.packages().map(|names| {
+        names
+            .filter(|&name| name != "thisos-arch-aarch64")
+            .map(|name| format!("--package={name}"))
+            .collect()
+    });
+    if x86_64.as_ref().is_none_or(|packages| !packages.is_empty()) {
+        steps.push(Step::new(Name::grouped("clippy", "x86_64"), move || {
+            let mut x86_64_clippy = cargo();
+            x86_64_clippy.arg("clippy");
+            match x86_64 {
+                Some(packages) => x86_64_clippy.args(packages),
+                None => x86_64_clippy.args(["--workspace", "--exclude", "thisos-arch-aarch64"]),
+            };
+            clippy(&mut x86_64_clippy)
+        }));
+    }
+    // Not --workspace --all-targets: that builds thisos-console's tests,
+    // which need std, for x86_64-unknown-none.
+    if scope.has(KERNEL) {
+        steps.push(Step::new(
+            Name::grouped("clippy", "x86_64 kernel tests"),
+            || clippy(cargo().args(["clippy", "-p", KERNEL, "--tests"])),
+        ));
+    }
+    // The user crates have aarch64-only code too, which the x86_64 pass
+    // above never compiles.
+    let aarch64: Vec<&str> = [KERNEL, "thisos-arch-aarch64", "thisos-rt"]
+        .into_iter()
+        .chain(ramdisk::PROGRAMS)
+        .filter(|name| scope.has(name))
+        .collect();
+    if !aarch64.is_empty() {
+        steps.push(Step::new(Name::grouped("clippy", "aarch64"), move || {
             let mut aarch64_clippy = cargo();
-            aarch64_clippy.args([
-                "clippy",
-                "-p",
-                "thisos-kernel",
-                "-p",
-                "thisos-arch-aarch64",
-                "-p",
-                "thisos-rt",
-            ]);
-            for package in ramdisk::PROGRAMS {
+            aarch64_clippy.arg("clippy");
+            for package in aarch64 {
                 aarch64_clippy.args(["-p", package]);
             }
             clippy(aarch64_clippy.args(["--target", Arch::Aarch64.target()]))
-        }),
-        Step::new(Name::grouped("clippy", "aarch64 kernel tests"), || {
-            clippy(cargo().args([
-                "clippy",
-                "-p",
-                "thisos-kernel",
-                "--tests",
-                "--target",
-                Arch::Aarch64.target(),
-            ]))
-        }),
-    ];
-    let libs = test::libs()?;
+        }));
+    }
+    if scope.has(KERNEL) {
+        steps.push(Step::new(
+            Name::grouped("clippy", "aarch64 kernel tests"),
+            || {
+                clippy(cargo().args([
+                    "clippy",
+                    "-p",
+                    KERNEL,
+                    "--tests",
+                    "--target",
+                    Arch::Aarch64.target(),
+                ]))
+            },
+        ));
+    }
+    let libs: Vec<PathBuf> = test::libs()?
+        .into_iter()
+        .filter(|manifest| scope.has_manifest(manifest))
+        .collect();
     for manifest in &libs {
         let manifest = manifest.clone();
         steps.push(Step::new(
@@ -93,25 +125,32 @@ pub fn steps() -> Result<Vec<Step>> {
             },
         ));
     }
-    steps.push(Step::new(Name::grouped("clippy", "xtask"), || {
-        clippy(
-            on_host(cargo().args(["clippy", "--manifest-path", "xtask/Cargo.toml"]))
-                .args(["--workspace", "--all-targets"]),
-        )
-    }));
-    steps.push(Step::new(Name::grouped("host tests", "xtask"), || {
-        exec(on_host(cargo().args([
-            "test",
-            "--manifest-path",
-            "xtask/Cargo.toml",
-            "--workspace",
-        ])))
-    }));
+    if scope.xtask() {
+        steps.push(Step::new(Name::grouped("clippy", "xtask"), || {
+            clippy(
+                on_host(cargo().args(["clippy", "--manifest-path", "xtask/Cargo.toml"]))
+                    .args(["--workspace", "--all-targets"]),
+            )
+        }));
+        steps.push(Step::new(Name::grouped("host tests", "xtask"), || {
+            exec(on_host(cargo().args([
+                "test",
+                "--manifest-path",
+                "xtask/Cargo.toml",
+                "--workspace",
+            ])))
+        }));
+    }
+    for manifest in &libs {
+        steps.push(test::host_step(manifest.clone()));
+    }
 
-    steps.extend(test::steps(Arch::X86_64, 1, false)?);
-    steps.push(test::qemu_step(Arch::X86_64, 4, false));
-    // The host tests just ran; aarch64 adds only its kernel's.
-    steps.push(test::qemu_step(Arch::Aarch64, 1, false));
+    if scope.boots() {
+        steps.push(test::qemu_step(Arch::X86_64, 1, false));
+        steps.push(test::qemu_step(Arch::X86_64, 4, false));
+        // The host tests just ran; aarch64 adds only its kernel's.
+        steps.push(test::qemu_step(Arch::Aarch64, 1, false));
+    }
     // cargo miri takes host-tuple as a target name and fails to build a
     // sysroot for it, so it gets the host's actual tuple.
     let host = output(Command::new("rustc").args(["--print", "host-tuple"]))?;
@@ -141,25 +180,32 @@ pub fn steps() -> Result<Vec<Step>> {
         ));
     }
 
-    for (name, manifest) in [("root", "Cargo.toml"), ("xtask", "xtask/Cargo.toml")] {
-        steps.push(Step::new(Name::grouped("cargo deny", name), move || {
-            exec(cargo().args([
-                "deny",
-                "--manifest-path",
-                manifest,
-                "--config",
-                "deny.toml",
-                "check",
-            ]))
-        }));
+    for (name, manifest, needed) in [
+        ("root", "Cargo.toml", scope.deny_root()),
+        ("xtask", "xtask/Cargo.toml", scope.deny_xtask()),
+    ] {
+        if needed {
+            steps.push(Step::new(Name::grouped("cargo deny", name), move || {
+                exec(cargo().args([
+                    "deny",
+                    "--manifest-path",
+                    manifest,
+                    "--config",
+                    "deny.toml",
+                    "check",
+                ]))
+            }));
+        }
     }
 
     // Clippy stops before codegen, so only the second assembles and links
     // the aarch64 kernel.
-    for arch in [Arch::X86_64, Arch::Aarch64] {
-        steps.push(Step::new(Name::grouped("build", arch.name()), move || {
-            build::build(arch, false, Kernel::Main).map(|_| ())
-        }));
+    if scope.boots() {
+        for arch in [Arch::X86_64, Arch::Aarch64] {
+            steps.push(Step::new(Name::grouped("build", arch.name()), move || {
+                build::build(arch, false, Kernel::Main).map(|_| ())
+            }));
+        }
     }
     Ok(steps)
 }
@@ -220,7 +266,58 @@ fn diagnostics(messages: &str) -> Result<(String, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use super::diagnostics;
+    use super::{diagnostics, steps};
+    use crate::scope::Scope;
+
+    fn names(paths: &[&str]) -> Vec<String> {
+        steps(&Scope::touching(paths).unwrap())
+            .unwrap()
+            .iter()
+            .map(|step| step.name.full())
+            .collect()
+    }
+
+    #[test]
+    fn a_change_gets_only_the_checks_it_reaches() {
+        assert_eq!(
+            names(&["README.md", "docs/design.md"]),
+            Vec::<String>::new()
+        );
+
+        let elf = names(&["lib/elf/src/lib.rs"]);
+        for wanted in [
+            "host tests lib/elf",
+            "miri lib/elf",
+            "miri arch/x86_64",
+            "clippy aarch64 kernel tests",
+            "QEMU tests aarch64, 1 CPU",
+            "build x86_64",
+        ] {
+            assert!(elf.iter().any(|name| name == wanted), "{wanted} missing");
+        }
+        for unneeded in ["miri lib/acpi", "clippy xtask", "cargo deny root"] {
+            assert!(
+                !elf.iter().any(|name| name == unneeded),
+                "{unneeded} included"
+            );
+        }
+
+        let xtask = names(&["xtask/src/commits.rs"]);
+        for wanted in [
+            "clippy xtask",
+            "host tests xtask",
+            "QEMU tests x86_64, 4 CPUs",
+            "build aarch64",
+        ] {
+            assert!(xtask.iter().any(|name| name == wanted), "{wanted} missing");
+        }
+        for unneeded in ["clippy x86_64", "rustfmt root", "miri", "cargo deny"] {
+            assert!(
+                !xtask.iter().any(|name| name.starts_with(unneeded)),
+                "{unneeded} included"
+            );
+        }
+    }
 
     /// Clippy's messages on nightly-2026-11-04 for `thisos-abi` with
     /// `-D warnings`, when `clippy.toml` named `core::mem::nonexistent_fn`.
