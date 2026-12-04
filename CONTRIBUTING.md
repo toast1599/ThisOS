@@ -211,7 +211,7 @@ For aarch64 the ELF is `target/aarch64-unknown-none-softfloat/debug/thisos-kerne
 
 ## CI
 
-GitHub Actions runs on every push:
+On each push of a branch, GitHub Actions runs those of these checks that the branch's changes since it forked from `main` need (see xtask):
 
 - the banned-pattern scan
 - rustfmt
@@ -222,7 +222,9 @@ GitHub Actions runs on every push:
 - `cargo deny`
 - an image build
 
-`.github/workflows/ci.yml` has one job on `ubuntu-26.04` that runs `cargo xtask ci --full`, so CI and a local run do the same checks. It installs the toolchain from `rust-toolchain.toml` with the runner's rustup, `cargo-deny` 0.20.2 as a prebuilt binary through `taiki-e/install-action`, and QEMU from Ubuntu's `qemu-system-x86` and `qemu-system-arm` packages, which the runner image lacks; the second has `qemu-system-aarch64`. Every action is pinned to a full commit SHA, with its tag in a comment. The workflow only reads the repository, and a new push cancels a run still going on the same ref.
+A push to `main` runs nothing, since `main` only takes fast-forwards to tips that passed on their branch.
+
+`.github/workflows/ci.yml` has one job on `ubuntu-26.04` that runs `cargo xtask ci`, so CI and a local run do the same checks. It runs all of them, `cargo xtask ci --full`, on `main` every Monday and Thursday at 06:00 UTC, and on `main` or the branch `--ref` names when started by hand with `gh workflow run ci.yml`. Those runs catch what changes without a commit: advisories that `cargo deny` reports, and the runner image. It checks out all of history, since the scope needs `origin/main`. It installs the toolchain from `rust-toolchain.toml` with the runner's rustup, `cargo-deny` 0.20.2 as a prebuilt binary through `taiki-e/install-action`, and QEMU from Ubuntu's `qemu-system-x86` and `qemu-system-arm` packages, which the runner image lacks; the second has `qemu-system-aarch64`. Every action is pinned to a full commit SHA, with its tag in a comment. The workflow only reads the repository, and a new push cancels a run still going on the same ref.
 
 CI caches the cargo registry and both target directories, keyed on `rust-toolchain.toml` and both `Cargo.lock` files. The cache holds `target/ovmf/` too: fetching OVMF from GitHub can take minutes, and the cache means CI pays that only when the pinned release changes. The `cargo xtask ci` step times out after 15 minutes on an exact cache hit and 45 otherwise, and the job after 60, which also bounds the network steps before it.
 

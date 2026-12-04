@@ -1,7 +1,14 @@
 name: CI
 
 on:
+  # main only takes fast-forwards to tips that passed here on their branch.
   push:
+    branches-ignore: [main]
+  # Branch runs check only what changed, so these catch what changes
+  # without a commit: new advisories for cargo deny, a new runner image.
+  schedule:
+    - cron: "0 6 * * 1,4"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,7 +24,11 @@ jobs:
     # cache, apt and install-action.
     timeout-minutes: 60
     steps:
+      # All of history: the scope needs origin/main and where HEAD forks
+      # from it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       # Installs the toolchain rust-toolchain.toml pins, with its components
       # and targets.
       - run: rustup toolchain install
@@ -41,5 +52,5 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm
       # A warm run takes 3-5 minutes. Without an exact cache hit both
       # workspaces, Miri's sysroot, OVMF and Limine come in from scratch.
-      - run: cargo xtask ci --full
+      - run: cargo xtask ci ${{ github.event_name != 'push' && '--full' || '' }}
         timeout-minutes: ${{ steps.cache.outputs.cache-hit == 'true' && 15 || 45 }}
