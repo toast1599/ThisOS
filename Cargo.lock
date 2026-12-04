@@ -110,6 +110,7 @@ dependencies = [
  "spin",
  "talc",
  "thisos-abi",
+ "thisos-elf",
  "thisos-fdt",
  "thisos-frames",
  "thisos-hal",
@@ -126,6 +127,7 @@ dependencies = [
  "talc",
  "thisos-abi",
  "thisos-acpi",
+ "thisos-elf",
  "thisos-frames",
  "thisos-hal",
  "thisos-locks",
@@ -265,6 +267,7 @@ dependencies = [
  "spin",
  "talc",
  "thisos-abi",
+ "thisos-elf",
 ]
 
 [[package]]

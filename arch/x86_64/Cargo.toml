@@ -16,6 +16,7 @@ spin = { version = "0.12", default-features = false, features = ["mutex", "spin_
 talc = { version = "5.1", features = ["counters"] }
 thisos-abi.workspace = true
 thisos-acpi.workspace = true
+thisos-elf.workspace = true
 thisos-frames.workspace = true
 thisos-hal.workspace = true
 thisos-locks.workspace = true

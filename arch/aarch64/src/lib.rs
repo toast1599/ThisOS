@@ -188,7 +188,7 @@ impl Platform for Aarch64 {
     type PageTables = KernelPageTables;
     type Context = Context;
 
-    const ELF_MACHINE: u16 = 183;
+    const ELF_MACHINE: u16 = thisos_elf::AARCH64;
 
     fn take_page_tables(alloc: &mut dyn FnMut() -> Option<Frame>) -> Option<KernelPageTables> {
         // SAFETY: boot_info recorded where Limine mapped all physical memory

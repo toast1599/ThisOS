@@ -8,7 +8,7 @@ use core::arch::asm;
 use core::arch::naked_asm;
 
 /// The `e_machine` of aarch64 ELF files.
-pub const ELF_MACHINE: u16 = 183;
+pub const ELF_MACHINE: u16 = thisos_elf::AARCH64;
 
 /// Where the kernel starts the program, with a 16-byte aligned stack, its
 /// argument in x0, and every other register zeroed, x29 and x30 included,

@@ -153,7 +153,7 @@ impl Platform for X86_64 {
     type PageTables = KernelPageTables;
     type Context = Context;
 
-    const ELF_MACHINE: u16 = 62;
+    const ELF_MACHINE: u16 = thisos_elf::X86_64;
 
     fn take_page_tables(alloc: &mut dyn FnMut() -> Option<Frame>) -> Option<KernelPageTables> {
         // SAFETY: boot_info recorded where the loader mapped all physical

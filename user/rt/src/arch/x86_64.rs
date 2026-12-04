@@ -8,7 +8,7 @@ use core::arch::asm;
 use core::arch::naked_asm;
 
 /// The `e_machine` of x86_64 ELF files.
-pub const ELF_MACHINE: u16 = 62;
+pub const ELF_MACHINE: u16 = thisos_elf::X86_64;
 
 /// Where the kernel starts the program, with a 16-byte aligned stack, its
 /// argument in RDI, and every other register zeroed, RBP included, which
