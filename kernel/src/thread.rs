@@ -1293,9 +1293,12 @@ mod tests {
     // the unpark often lands while the thread is still switching out, which
     // sends no wake interrupt. CPU 1 then has to find the thread ready
     // before it sleeps, or it sleeps until its next tick, up to 10 ms on.
+    // Waking at the tick took over 5 ms in 49 to 198 of 2500 rounds, and
+    // waking at once took that long in at most 1, when the host held up a
+    // vCPU. 500 rounds sometimes showed the bug in none.
     #[test_case]
     fn an_unpark_as_a_thread_parks_wakes_its_cpu_at_once() {
-        const ROUNDS: u64 = 500;
+        const ROUNDS: u64 = 2500;
         static ID: AtomicU64 = AtomicU64::new(u64::MAX);
         static PARKING: AtomicU64 = AtomicU64::new(0);
         static GO: AtomicU64 = AtomicU64::new(0);
@@ -1338,9 +1341,8 @@ mod tests {
             worst = worst.max(took);
         }
         wait_for_exits();
-        assert_eq!(
-            slow,
-            0,
+        assert!(
+            slow <= ROUNDS / 100,
             "{slow} of {ROUNDS} wakes took over 5 ms, the longest {} us",
             worst * 1_000_000 / hz
         );
