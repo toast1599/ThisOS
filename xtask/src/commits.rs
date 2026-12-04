@@ -232,12 +232,17 @@ fn git_in(repo: &Path) -> Command {
     cmd
 }
 
-/// The work item a branch named `<issue>-<short-name>` is for.
-fn issue(branch: &str) -> Result<u32> {
+/// The work item a branch named `<issue>-<short-name>` is for, or `None` for
+/// a branch whose name doesn't start with a digit, which has no issue.
+fn issue(branch: &str) -> Result<Option<u32>> {
+    if !branch.starts_with(|c: char| c.is_ascii_digit()) {
+        return Ok(None);
+    }
     branch
         .split_once('-')
         .filter(|(_, name)| !name.is_empty())
         .and_then(|(number, _)| number.parse().ok())
+        .map(Some)
         .with_context(|| {
             format!("branch {branch:?} isn't named <issue>-<short-name>, such as 123-practices")
         })
@@ -257,11 +262,10 @@ fn commits(base: &str) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
-/// What is wrong with the messages of work item `issue`'s commits, oldest
-/// first, a line per problem naming its commit.
-fn lint(issue: u32, commits: &[(String, String)]) -> Vec<String> {
-    let refs = format!("Refs #{issue}");
-    let closes = format!("Closes #{issue}");
+/// What is wrong with the messages of a branch's commits, oldest first, a
+/// line per problem naming its commit. `issue` is the branch's work item, if
+/// it has one.
+fn lint(issue: Option<u32>, commits: &[(String, String)]) -> Vec<String> {
     let mut problems = Vec::new();
     for (i, (sha, message)) in commits.iter().enumerate() {
         let mut found = Vec::new();
@@ -286,6 +290,24 @@ fn lint(issue: u32, commits: &[(String, String)]) -> Vec<String> {
                 found.push("has a Co-authored-by trailer".to_owned());
             }
         }
+        let Some(issue) = issue else {
+            if message.lines().any(|line| line.starts_with("Refs #")) {
+                found.push("has a `Refs #N` line, but its branch has no issue".to_owned());
+            }
+            if let Some(words) = closing(message) {
+                found.push(format!(
+                    "has {words:?}, which closes an issue, but its branch has none"
+                ));
+            }
+            problems.extend(
+                found
+                    .into_iter()
+                    .map(|what| format!("{} {what}", short(sha))),
+            );
+            continue;
+        };
+        let refs = format!("Refs #{issue}");
+        let closes = format!("Closes #{issue}");
         let has = |want: &str| message.lines().any(|line| line.trim_end() == want);
         // The tip of a branch that lands only part of an item says Refs
         // too.
@@ -315,10 +337,17 @@ fn lint(issue: u32, commits: &[(String, String)]) -> Vec<String> {
                 ));
             }
         }
-        let short = sha.get(..12).unwrap_or(sha);
-        problems.extend(found.into_iter().map(|what| format!("{short} {what}")));
+        problems.extend(
+            found
+                .into_iter()
+                .map(|what| format!("{} {what}", short(sha))),
+        );
     }
     problems
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..12).unwrap_or(sha)
 }
 
 /// Whether `rest`, a line after `Fixes:`, is ` <12 hex digits> ("<subject>")`.
@@ -484,13 +513,13 @@ mod tests {
                  Fixes: 9a507c6e556c (\"Spread init's programs over every CPU\")\nCloses #123",
             ),
         ];
-        assert_eq!(lint(123, &series), Vec::<String>::new());
+        assert_eq!(lint(Some(123), &series), Vec::<String>::new());
         // A branch that lands part of the item.
         let part = [
             commit("Add the rules\n\nRefs #123"),
             commit("Add the check\n\nRefs #123"),
         ];
-        assert_eq!(lint(123, &part), Vec::<String>::new());
+        assert_eq!(lint(Some(123), &part), Vec::<String>::new());
     }
 
     #[test]
@@ -503,7 +532,7 @@ mod tests {
             commit("Finish\n\nCo-authored-by: someone\nSee #123\nfixes #9"),
         ];
         assert_eq!(
-            lint(123, &series),
+            lint(Some(123), &series),
             [
                 "9a507c6e556c has a subject of 73 characters, over 72",
                 "9a507c6e556c needs a blank line after its subject",
@@ -520,11 +549,33 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_without_an_issue_names_none() {
+        let series = [
+            commit("Add the rules"),
+            commit(
+                "Fix the scan\n\nFixes: 9a507c6e556c (\"Spread init's programs over every CPU\")",
+            ),
+        ];
+        assert_eq!(lint(None, &series), Vec::<String>::new());
+        let series = [
+            commit("Add the rules\n\nRefs #123"),
+            commit("Fix it\n\nCloses #9"),
+        ];
+        assert_eq!(
+            lint(None, &series),
+            [
+                "9a507c6e556c has a `Refs #N` line, but its branch has no issue",
+                "9a507c6e556c has \"Closes #9\", which closes an issue, but its branch has none",
+            ]
+        );
+    }
+
+    #[test]
     fn reads_the_issue_from_the_branch() {
-        assert_eq!(issue("123-practices").unwrap(), 123);
-        assert!(issue("practices").is_err());
+        assert_eq!(issue("123-practices").unwrap(), Some(123));
         assert!(issue("123-").is_err());
-        assert!(issue("fix-cursor").is_err());
+        assert!(issue("12x-cursor").is_err());
+        assert_eq!(issue("fix-cursor").unwrap(), None);
     }
 
     /// A renamed group in `ci` would drop out of the check silently.
