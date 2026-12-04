@@ -65,24 +65,44 @@ fn source(path: &str) -> Result<Option<String>> {
 
 /// The banned patterns in `source`, one `path:line: pattern` each, naming
 /// the line of the pattern's first word. The words of a pattern may be on
-/// different lines, which rustfmt would join, but not under rustfmt::skip.
-/// An unchecked operation is any name with an `unchecked` part between
-/// underscores, which is how core, alloc and the crates here name them.
+/// different lines, which rustfmt would join, but not under rustfmt::skip,
+/// and only whitespace may come between them. An unchecked operation is any
+/// name with an `unchecked` part between underscores, which is how core,
+/// alloc and the crates here name them.
 fn scan(path: &str, source: &str) -> Vec<String> {
     let lines: Vec<&str> = source.lines().collect();
     let code = code(source);
     // code keeps every line break, so its line numbers are source's.
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '\'';
+    // Each word with its line and the text since the word before it.
     let mut words = Vec::new();
-    for (i, line) in code.lines().enumerate() {
-        words.extend(
-            line.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\''))
-                .filter(|word| !word.is_empty())
-                .map(|word| (i, word)),
-        );
+    let mut line = 0;
+    let mut gap_start = 0;
+    let mut chars = code.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        if !is_word(c) {
+            if c == '\n' {
+                line += 1;
+            }
+            continue;
+        }
+        let mut end = start + c.len_utf8();
+        while let Some(&(k, d)) = chars.peek() {
+            if !is_word(d) {
+                break;
+            }
+            end = k + d.len_utf8();
+            chars.next();
+        }
+        words.push((line, &code[gap_start..start], &code[start..end]));
+        gap_start = end;
     }
     let mut found = Vec::new();
-    for (j, &(i, word)) in words.iter().enumerate() {
-        let next = words.get(j + 1).map(|&(_, next)| next);
+    for (j, &(i, _, word)) in words.iter().enumerate() {
+        let next = words
+            .get(j + 1)
+            .filter(|(_, gap, _)| gap.trim().is_empty())
+            .map(|&(_, _, next)| next);
         let banned = match (word, next) {
             ("static", Some("mut")) => "static mut".to_owned(),
             ("'static", Some("mut"))
@@ -269,6 +289,17 @@ mod tests {
                 "kernel/src/lib.rs:2: &'static mut",
                 "kernel/src/lib.rs:7: static mut",
             ]
+        );
+    }
+
+    #[test]
+    fn needs_only_whitespace_between_a_patterns_words() {
+        let source = "fn f<T: 'static>(mut x: T) {}\n\
+                      fn g<T: 'static>(x: T) -> impl FnMut() { move || {} }\n\
+                      fn h(x: &'static mut u8) {}\n";
+        assert_eq!(
+            scan("kernel/src/lib.rs", source),
+            ["kernel/src/lib.rs:3: &'static mut"]
         );
     }
 
