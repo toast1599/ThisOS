@@ -14,7 +14,7 @@ An ADR has a status line, a date, and three sections: Context, Decision and Cons
 
 ## Work items
 
-Each milestone is a GitHub milestone. A work item of two or more related commits is a GitHub issue, opened when work on it starts and closed by the item's last commit; a change of one commit has no issue, so the issue count stays a count of real work items. Commits and landing below says how commits are written and how they land. A work item is small enough to review in one sitting, and ends with something that builds or boots.
+Each milestone is a GitHub milestone. A work item of two or more related commits is a GitHub issue, opened when work on it starts and closed by the item's last commit; a change of one commit has no issue, so the issue count stays a count of real work items. Commits and landing below says how commits are written and how they land. What lands at once, a work item or one part of a larger one (see Commits and landing), is small enough to review in one sitting, and ends with something that builds or boots.
 
 aarch64 runs behind x86_64 ([0006](docs/adr/0006-aarch64-behind-x86_64.md)). A work item is built and tested for x86_64. When it adds a HAL call, the aarch64 crate gets a stub that panics with `<call> isn't ported to aarch64`, and `cargo xtask ci` has to stay green, which builds and lints aarch64 too. A port to aarch64 is a work item of its own, scheduled through a decision round, and a milestone's closing notes list what aarch64 still lacks.
 
