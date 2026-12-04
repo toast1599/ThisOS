@@ -1,7 +1,7 @@
 # 0001. The kernel owns memory, scheduling, handles, IPC and interrupt delivery
 
 - **Status:** Accepted
-- **Date:** 2026-11-04
+- **Date:** 2026-11-04, updated 2026-12-05
 
 ## Context
 
@@ -22,5 +22,5 @@ Drivers, filesystems, networking and all other services run in user space. A mec
 ## Consequences
 
 - The first user program can run at milestone 3, with no user-space resource managers.
-- The kernel is larger than seL4's. Its unsafe code stays in the arch crate, and the generic kernel forbids unsafe code.
+- The kernel is larger than seL4's. Its unsafe code stays in the arch crates, and the generic kernel forbids unsafe code.
 - Page faults are handled in the kernel. Pagers in user space, if ever wanted, need a new record.

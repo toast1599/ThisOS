@@ -1,7 +1,7 @@
 # 0012. Per-CPU state through GS, and the CPU count read at runtime
 
 - **Status:** Accepted
-- **Date:** 2026-11-26
+- **Date:** 2026-11-26, updated 2026-12-05
 
 ## Context
 
@@ -14,11 +14,11 @@ Until now x86_64 kept one TSS, one set of IST stacks, one GDT, and the SYSCALL s
 - **Per CPU.** Each CPU has its own GDT, whose TSS descriptor names its own TSS, and four guarded IST stacks: the boot CPU's moved from boot stacks as before, an AP's from the kernel's stack allocator before its INIT. All CPUs share one IDT.
 - **One setup function.** The boot CPU and each AP run the same `init_cpu`: descriptor tables, GS bases, CR0, CR4, EFER and the SYSCALL MSRs, written whole rather than copied. CR0 is PE, MP, ET, NE, WP, EM and PG, with AM clear, so RFLAGS.AC means only SMAP's user access. CR4 is PAE, MCE, SMEP and SMAP, PGE, and UMIP where CPUID reports it. An AP also takes the PAT the boot CPU wrote and puts its APIC in x2APIC mode. The boot CPU still turns global pages on in `paging::take` and writes the PAT in `pat::write_combine`, which run later.
 - **Count.** `cpu::count()` is the number `Platform::start_cpus` returns, 1 until then. aarch64 returns index 0 and count 1.
-- **HAL.** No calls for IPIs or shootdowns yet; the scheduler and TLB shootdown items add them with their callers.
+- **HAL.** No calls for IPIs or shootdowns in this change; later items added them with their callers. The scheduler added `Platform::send_ipi` with `Ipi::Wake`, and the panic path `Ipi::Stop`; shootdowns stay inside the arch's `unmap` and `unmap_stack`, with no HAL call of their own.
 
 ## Consequences
 
 - A parked AP takes traps on the kernel's IDT and its own IST stacks, so a fault there reaches the trap handler, which panics naming the CPU.
 - An NMI, #MC or #DB costs one RDMSR more on entry.
 - CPUs without UMIP let user code read the addresses of the GDT and TSS through SGDT and STR; the ring-3 test logs a warning there instead of failing.
-- The status cells stay sized for the count at boot, before the APs start; the scheduler item sizes them for every CPU.
+- The status cells were sized for the count at boot, before the APs start, until the scheduler item sized them for every CPU.

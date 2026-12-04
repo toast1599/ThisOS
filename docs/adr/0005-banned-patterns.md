@@ -1,7 +1,7 @@
 # 0005. Banned patterns
 
 - **Status:** Accepted
-- **Date:** 2026-11-05
+- **Date:** 2026-11-05, updated 2026-12-05
 
 ## Context
 
@@ -9,13 +9,13 @@ The rules for unsafe code in CONTRIBUTING.md say how unsafe code is written, not
 
 ## Decision
 
-CONTRIBUTING.md's Banned patterns section lists constructs that no crate uses, each with what to use instead and how it is caught. They cover aliasing (`static mut`, `&'static mut`, references to memory the hardware or another mapping writes, unbounded lifetimes, leaking to get `'static`), values (`transmute`, uninitialized memory, integers turned into pointers, unchecked operations) and escape hatches (locks shared with handlers, `Send` and `Sync` impls that don't encode their invariant, `#[allow]`, unsafe attributes outside the arch crate).
+CONTRIBUTING.md's Banned patterns section lists constructs that no crate uses, each with what to use instead and how it is caught. They cover aliasing (`static mut`, `&'static mut`, references to memory the hardware or another mapping writes, unbounded lifetimes, leaking to get `'static`), values (`transmute`, uninitialized memory, integers turned into pointers, unchecked operations) and escape hatches (locks shared with handlers, `Send` and `Sync` impls that don't encode their invariant, `#[allow]`, unsafe attributes outside the arch crates and `thisos-rt`) and formatting (comment lines over 80 columns, which rustfmt doesn't wrap).
 
-Lints catch what they can: `clippy::allow_attributes`, `clippy::mem_forget` and a `disallowed-methods` list in `clippy.toml`. `cargo xtask ci` runs a source check for `static mut` and `&'static mut`, which no lint catches, and for any name with an `unchecked` part, since `disallowed-methods` catches only the paths it lists and core and alloc have about 200 unchecked ones. Review catches the rest.
+Lints catch what they can: `clippy::allow_attributes`, `clippy::mem_forget` and a `disallowed-methods` list in `clippy.toml`. `cargo xtask ci` runs a source check for `static mut` and `&'static mut`, which no lint catches, and for any name with an `unchecked` part, since `disallowed-methods` catches only the paths it lists and core and alloc have about 200 unchecked ones, and for comment lines over 80 columns. Review catches the rest.
 
 The loader is the one exception, for the two references `bootloader_api` hands over. `entry_point!` fixes the entry signature as `fn(&'static mut BootInfo) -> !`, so that reference goes no further than the function `entry!` generates and `boot_info`, which copies out what the kernel needs, and it never leaves the arch crate. `FrameBuffer` keeps the framebuffer's address private, and every accessor returns a slice, so `framebuffer()` makes one `&mut [u8]` with `buffer_mut`, takes its pointer range, and never reads or writes through it. Replacing `entry_point!` with ThisOS's own `_start`, and reading the framebuffer's address from the loader's structure some other way, would remove both, at the cost of checking every `bootloader` upgrade against what that crate does.
 
-Integers become pointers only in the arch crate, for addresses that reach it as integers from the hardware or the loader, or that it maps itself. No pointer with provenance exists for the kernel stack the frame-pointer walk reads, for the page tables CR3 names, or for pages the arch crate maps into kernel space, such as the heap's, so a narrower rule would forbid code that has no alternative. The heap makes one pointer from its base address and derives the rest from it. `thisos-rt` has the same need for its heap, whose pages the map syscall maps and no Rust pointer reaches, and makes its one pointer from the heap's base the same way.
+Integers become pointers only in the arch crates, for addresses that reach them as integers from the hardware or the loader, or that they map themselves. No pointer with provenance exists for the kernel stack the frame-pointer walk reads, for the page tables CR3 names, or for pages the arch crate maps into kernel space, such as the heap's, so a narrower rule would forbid code that has no alternative. The heap makes one pointer from its base address and derives the rest from it. `thisos-rt` has the same need for its heap, whose pages the map syscall maps and no Rust pointer reaches, and makes its one pointer from the heap's base the same way.
 
 ## Consequences
 

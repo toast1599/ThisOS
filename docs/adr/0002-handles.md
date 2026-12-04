@@ -1,7 +1,7 @@
 # 0002. Typed handles with a small set of rights, moved when sent
 
 - **Status:** Accepted
-- **Date:** 2026-11-04
+- **Date:** 2026-11-04, updated 2026-12-05
 
 ## Context
 
@@ -15,7 +15,7 @@ Any of these can work. The goal here is a model that is simple, safe and explici
 
 ## Decision
 
-- **Typed.** Each handle names one kernel object of a fixed type, such as a channel, memory object, thread, process or interrupt.
+- **Typed.** Each handle names one kernel object of a fixed type, such as a channel, memory object, process or interrupt. Threads have no handles of their own ([0009](0009-process-building.md)).
 - **Rights.** A handle carries rights from a fixed set: read, write, execute (memory objects only), duplicate and transfer. Rights can be removed and never added.
 - **Moved on send.** Sending a handle over a channel moves it out of the sender. Sharing an object needs an explicit duplicate.
 - **No ambient authority.** A new process holds only the handles its creator passes to it. The kernel has no global names.

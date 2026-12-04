@@ -10,7 +10,7 @@ Every choice that has a reasonable alternative goes to the maintainer before its
 - Answers that are hard to reverse also get a record in `docs/adr/`. These are the syscall ABI, the kernel's object model, IPC semantics and policies like the ones in this file.
 - Everything else is stated in the commit message.
 
-An ADR has a status line, a date, and three sections: Context, Decision and Consequences. It is under a page long, and is numbered in sequence (`0005-short-name.md`). A provisional ADR says what will confirm it.
+An ADR has a status line, a date, and three sections: Context, Decision and Consequences. It is under a page long, and is numbered in sequence (`0005-short-name.md`). A provisional ADR says what will confirm it. When a later change makes part of an ADR untrue, that part is corrected in place and the date line adds `updated <date>`; Git keeps what it said before.
 
 ## Work items
 
