@@ -300,7 +300,9 @@ numbered! {
         BufferTooSmall = 16,
         /// A message carries an endpoint of the channel it is sent on, or
         /// one at which a message carrying an endpoint waits; either could
-        /// queue endpoints in a cycle that nothing frees.
+        /// queue endpoints in a cycle that nothing frees. The second refuses
+        /// sends that couldn't close one too, so receive what waits at an
+        /// endpoint before passing it on.
         Cycle = 17,
         /// A wait's time passed with no wanted signal.
         TimedOut = 18,
