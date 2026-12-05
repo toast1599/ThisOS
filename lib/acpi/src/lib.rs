@@ -1,8 +1,8 @@
-//! A reader for the ACPI tables that list a machine's CPUs: the RSDP, the
-//! XSDT it points to, and the MADT. Each table arrives as a byte slice that
-//! the caller read from physical memory, sized by [`table_size`] for the
-//! XSDT and the MADT, and is checked whole when it is made, so walking it
-//! afterwards can't fail.
+//! A reader for the ACPI tables that list a machine's CPUs and interrupt
+//! controllers: the RSDP, the XSDT it points to, and the MADT. Each table
+//! arrives as a byte slice that the caller read from physical memory, sized
+//! by [`table_size`] for the XSDT and the MADT, and is checked whole when it
+//! is made, so walking it afterwards can't fail.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -21,9 +21,13 @@ const RSDP_V1_SIZE: usize = 20;
 const MADT_ENTRIES: usize = HEADER_SIZE + 8;
 
 const LOCAL_APIC: u8 = 0;
+const IO_APIC: u8 = 1;
+const OVERRIDE: u8 = 2;
 const LOCAL_X2APIC: u8 = 9;
 const ENABLED: u32 = 1 << 0;
 const ONLINE_CAPABLE: u32 = 1 << 1;
+/// ISA has IRQs 0 to 15.
+const ISA_IRQS: u8 = 16;
 
 /// What is wrong with a table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +44,13 @@ pub enum Error {
     Malformed(usize),
     /// Two MADT entries that may be started give this APIC ID.
     DuplicateId(u32),
+    /// Two interrupt source overrides name this ISA IRQ.
+    DuplicateOverride(u8),
+}
+
+fn le16(bytes: &[u8], at: usize) -> Option<u16> {
+    let half = bytes.get(at..at.checked_add(2)?)?;
+    Some(u16::from_le_bytes([half[0], half[1]]))
 }
 
 fn le32(bytes: &[u8], at: usize) -> Option<u32> {
@@ -165,6 +176,88 @@ pub struct Cpu {
     pub state: State,
 }
 
+/// An IOAPIC as an MADT entry lists it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IoApic {
+    /// Its IOAPIC ID.
+    pub id: u8,
+    /// The physical address of its registers.
+    pub address: u64,
+    /// The GSI its first input delivers; each further input delivers the
+    /// next.
+    pub gsi_base: u32,
+}
+
+/// When a line signals an interrupt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    /// On a change of level, once per change.
+    Edge,
+    /// For as long as the line is asserted.
+    Level,
+}
+
+/// Which level asserts a line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Polarity {
+    /// The line is asserted high.
+    High,
+    /// The line is asserted low.
+    Low,
+}
+
+/// Where an ISA IRQ arrives, and how its line signals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Route {
+    /// The GSI it arrives on: an IOAPIC input, numbered across every
+    /// IOAPIC.
+    pub gsi: u32,
+    /// When its line signals.
+    pub trigger: Trigger,
+    /// Which level asserts its line.
+    pub polarity: Polarity,
+}
+
+/// An interrupt source override: ISA IRQ `irq` takes `route` rather than
+/// ISA's default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Override {
+    /// The ISA IRQ.
+    pub irq: u8,
+    /// Where it arrives instead, and how it signals.
+    pub route: Route,
+}
+
+/// The override an MADT entry gives, or `None` if the entry is malformed:
+/// a bus other than ISA, an IRQ ISA doesn't have or a reserved flag value.
+/// Flags that conform to the bus give ISA's edge trigger and high polarity.
+fn parse_override(entry: &[u8]) -> Option<Override> {
+    let (&bus, &irq) = (entry.get(2)?, entry.get(3)?);
+    let gsi = le32(entry, 4)?;
+    let flags = le16(entry, 8)?;
+    if bus != 0 || irq >= ISA_IRQS {
+        return None;
+    }
+    let polarity = match flags & 0b11 {
+        0b00 | 0b01 => Polarity::High,
+        0b11 => Polarity::Low,
+        _ => return None,
+    };
+    let trigger = match flags >> 2 & 0b11 {
+        0b00 | 0b01 => Trigger::Edge,
+        0b11 => Trigger::Level,
+        _ => return None,
+    };
+    Some(Override {
+        irq,
+        route: Route {
+            gsi,
+            trigger,
+            polarity,
+        },
+    })
+}
+
 /// A checked MADT.
 #[derive(Clone, Copy, Debug)]
 pub struct Madt<'a> {
@@ -173,8 +266,9 @@ pub struct Madt<'a> {
 
 impl<'a> Madt<'a> {
     /// Checks the MADT at the start of `bytes`: its header, that every
-    /// entry lies inside it and that each CPU entry is long enough, and that
-    /// no two CPUs that may be started share an APIC ID.
+    /// entry lies inside it, that each CPU, IOAPIC and override entry is
+    /// long enough and each override well formed, that no two CPUs that may
+    /// be started share an APIC ID, and that no two overrides name one IRQ.
     pub fn new(bytes: &'a [u8]) -> Result<Self, Error> {
         let table = table(bytes, *b"APIC")?;
         let entries = table.get(MADT_ENTRIES..).ok_or(Error::Truncated)?;
@@ -187,10 +281,15 @@ impl<'a> Madt<'a> {
             let len = usize::from(len);
             let least = match kind {
                 LOCAL_APIC => 8,
+                IO_APIC => 12,
+                OVERRIDE => 10,
                 LOCAL_X2APIC => 16,
                 _ => 2,
             };
             if len < least || at + len > entries.len() {
+                return Err(Error::Malformed(offset));
+            }
+            if kind == OVERRIDE && parse_override(&entries[at..at + len]).is_none() {
                 return Err(Error::Malformed(offset));
             }
             at += len;
@@ -211,36 +310,91 @@ impl<'a> Madt<'a> {
                 return Err(Error::DuplicateId(cpu.apic_id));
             }
         }
+        // isa_route couldn't choose between two routes for one IRQ.
+        for (i, o) in madt.overrides().enumerate() {
+            if madt.overrides().skip(i + 1).any(|other| other.irq == o.irq) {
+                return Err(Error::DuplicateOverride(o.irq));
+            }
+        }
         Ok(madt)
+    }
+
+    /// Every entry's type and bytes, in the table's order.
+    fn entries(&self) -> impl Iterator<Item = (u8, &'a [u8])> + 'a {
+        let mut rest = self.entries;
+        core::iter::from_fn(move || {
+            let (&[kind, len], _) = rest.split_first_chunk()?;
+            let (entry, after) = rest.split_at_checked(usize::from(len))?;
+            rest = after;
+            Some((kind, entry))
+        })
     }
 
     /// Every CPU the Local APIC and Local x2APIC entries list, in the
     /// table's order.
     pub fn cpus(&self) -> impl Iterator<Item = Cpu> + 'a {
-        let mut rest = self.entries;
-        core::iter::from_fn(move || {
-            loop {
-                let (&[kind, len], _) = rest.split_first_chunk()?;
-                let (entry, after) = rest.split_at_checked(usize::from(len))?;
-                rest = after;
-                let (apic_id, uid, flags) = match kind {
-                    LOCAL_APIC => (u32::from(entry[3]), u32::from(entry[2]), le32(entry, 4)?),
-                    LOCAL_X2APIC => (le32(entry, 4)?, le32(entry, 12)?, le32(entry, 8)?),
-                    _ => continue,
-                };
-                let state = if flags & ENABLED != 0 {
-                    State::Enabled
-                } else if flags & ONLINE_CAPABLE != 0 {
-                    State::OnlineCapable
-                } else {
-                    State::Disabled
-                };
-                return Some(Cpu {
-                    apic_id,
-                    uid,
-                    state,
-                });
+        self.entries().filter_map(|(kind, entry)| {
+            let (apic_id, uid, flags) = match kind {
+                LOCAL_APIC => (u32::from(entry[3]), u32::from(entry[2]), le32(entry, 4)?),
+                LOCAL_X2APIC => (le32(entry, 4)?, le32(entry, 12)?, le32(entry, 8)?),
+                _ => return None,
+            };
+            let state = if flags & ENABLED != 0 {
+                State::Enabled
+            } else if flags & ONLINE_CAPABLE != 0 {
+                State::OnlineCapable
+            } else {
+                State::Disabled
+            };
+            Some(Cpu {
+                apic_id,
+                uid,
+                state,
+            })
+        })
+    }
+
+    /// Every IOAPIC the table lists, in its order.
+    pub fn io_apics(&self) -> impl Iterator<Item = IoApic> + 'a {
+        self.entries().filter_map(|(kind, entry)| {
+            if kind != IO_APIC {
+                return None;
             }
+            Some(IoApic {
+                id: entry[2],
+                address: u64::from(le32(entry, 4)?),
+                gsi_base: le32(entry, 8)?,
+            })
+        })
+    }
+
+    /// Every interrupt source override the table lists, in its order.
+    pub fn overrides(&self) -> impl Iterator<Item = Override> + 'a {
+        self.entries()
+            .filter(|&(kind, _)| kind == OVERRIDE)
+            .filter_map(|(_, entry)| parse_override(entry))
+    }
+
+    /// Where ISA IRQ `irq` arrives and how it signals: its override's
+    /// route, or else GSI `irq`, edge-triggered and active-high, as ACPI
+    /// has ISA IRQs map to the first IOAPIC's inputs. `None` for an IRQ
+    /// above 15, and for one whose GSI an override gives to another IRQ,
+    /// as IRQ 0's override takes IRQ 2's GSI on most PCs.
+    pub fn isa_route(&self, irq: u8) -> Option<Route> {
+        if irq >= ISA_IRQS {
+            return None;
+        }
+        if let Some(o) = self.overrides().find(|o| o.irq == irq) {
+            return Some(o.route);
+        }
+        let gsi = u32::from(irq);
+        if self.overrides().any(|o| o.route.gsi == gsi) {
+            return None;
+        }
+        Some(Route {
+            gsi,
+            trigger: Trigger::Edge,
+            polarity: Polarity::High,
         })
     }
 }
@@ -252,6 +406,8 @@ mod tests {
     use std::vec::Vec;
 
     use super::*;
+    use Polarity::{High, Low};
+    use Trigger::{Edge, Level};
 
     /// Sets the checksum byte at `at` so that `bytes` sums to zero.
     fn seal(bytes: &mut [u8], at: usize) {
@@ -299,6 +455,28 @@ mod tests {
         e.extend(flags.to_le_bytes());
         e.extend(uid.to_le_bytes());
         e
+    }
+
+    fn io_apic(id: u8, address: u32, gsi_base: u32) -> Vec<u8> {
+        let mut e = std::vec![IO_APIC, 12, id, 0];
+        e.extend(address.to_le_bytes());
+        e.extend(gsi_base.to_le_bytes());
+        e
+    }
+
+    fn source_override(irq: u8, gsi: u32, flags: u16) -> Vec<u8> {
+        let mut e = std::vec![OVERRIDE, 10, 0, irq];
+        e.extend(gsi.to_le_bytes());
+        e.extend(flags.to_le_bytes());
+        e
+    }
+
+    fn route(gsi: u32, trigger: Trigger, polarity: Polarity) -> Route {
+        Route {
+            gsi,
+            trigger,
+            polarity,
+        }
     }
 
     fn madt(entries: &[Vec<u8>]) -> Vec<u8> {
@@ -426,6 +604,132 @@ mod tests {
         // Firmware pads the table with disabled entries that all say 0xff.
         let t = madt(&[local_apic(0, 0xff, 0), local_apic(1, 0xff, 0)]);
         assert!(Madt::new(&t).is_ok());
+    }
+
+    #[test]
+    fn madt_lists_io_apics_and_overrides() {
+        let t = madt(&[
+            local_apic(0, 0, ENABLED),
+            io_apic(2, 0xfec0_0000, 0),
+            io_apic(3, 0xfec0_1000, 24),
+            source_override(0, 2, 0),
+            source_override(9, 9, 0b1101),
+            source_override(11, 30, 0b1111),
+        ]);
+        let madt = Madt::new(&t).unwrap();
+        let chip = |id, address, gsi_base| IoApic {
+            id,
+            address,
+            gsi_base,
+        };
+        assert_eq!(
+            madt.io_apics().collect::<Vec<_>>(),
+            [chip(2, 0xfec0_0000, 0), chip(3, 0xfec0_1000, 24)]
+        );
+        let entry = |irq, route| Override { irq, route };
+        assert_eq!(
+            madt.overrides().collect::<Vec<_>>(),
+            [
+                entry(0, route(2, Edge, High)),
+                entry(9, route(9, Level, High)),
+                entry(11, route(30, Level, Low)),
+            ]
+        );
+    }
+
+    #[test]
+    fn isa_irqs_keep_their_own_gsi_unless_overridden() {
+        let t = madt(&[source_override(0, 2, 0), source_override(9, 9, 0b1101)]);
+        let madt = Madt::new(&t).unwrap();
+        assert_eq!(madt.isa_route(0), Some(route(2, Edge, High)));
+        assert_eq!(madt.isa_route(1), Some(route(1, Edge, High)));
+        assert_eq!(madt.isa_route(9), Some(route(9, Level, High)));
+        // IRQ 0 took GSI 2.
+        assert_eq!(madt.isa_route(2), None);
+        assert_eq!(madt.isa_route(16), None);
+    }
+
+    #[test]
+    fn madt_rejects_malformed_io_apics_and_overrides() {
+        let mut short = io_apic(0, 0xfec0_0000, 0);
+        short[1] = 11;
+        short.truncate(11);
+        let mut short_override = source_override(1, 1, 0);
+        short_override[1] = 9;
+        short_override.truncate(9);
+        let mut bus = source_override(1, 1, 0);
+        bus[2] = 1;
+        let reserved_polarity = source_override(1, 1, 0b10);
+        let reserved_trigger = source_override(1, 1, 0b1000);
+        let not_isa = source_override(16, 16, 0);
+        for entry in [
+            short,
+            short_override,
+            bus,
+            reserved_polarity,
+            reserved_trigger,
+            not_isa,
+        ] {
+            let t = madt(&[entry]);
+            assert_eq!(Madt::new(&t).err(), Some(Error::Malformed(MADT_ENTRIES)));
+        }
+
+        let t = madt(&[source_override(0, 2, 0), source_override(0, 0, 0)]);
+        assert_eq!(Madt::new(&t).err(), Some(Error::DuplicateOverride(0)));
+    }
+
+    #[test]
+    fn qemu_q35_routes_isa_irqs_through_one_io_apic() {
+        let edge = |gsi| Some(route(gsi, Edge, High));
+        let level = |gsi| Some(route(gsi, Level, High));
+        let madt = Madt::new(include_bytes!("../data/qemu-q35-smp4.madt")).unwrap();
+        let chip = IoApic {
+            id: 0,
+            address: 0xfec0_0000,
+            gsi_base: 0,
+        };
+        assert_eq!(madt.io_apics().collect::<Vec<_>>(), [chip]);
+        let routes: Vec<_> = (0..16).map(|irq| madt.isa_route(irq)).collect();
+        assert_eq!(
+            routes,
+            [
+                edge(2),
+                edge(1),
+                None,
+                edge(3),
+                edge(4),
+                level(5),
+                edge(6),
+                edge(7),
+                edge(8),
+                level(9),
+                level(10),
+                level(11),
+                edge(12),
+                edge(13),
+                edge(14),
+                edge(15),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_83da_routes_isa_irqs_through_one_io_apic() {
+        let edge = |gsi| Some(route(gsi, Edge, High));
+        let level = |gsi| Some(route(gsi, Level, High));
+        let madt = Madt::new(include_bytes!("../data/83da.madt")).unwrap();
+        let chip = IoApic {
+            id: 2,
+            address: 0xfec0_0000,
+            gsi_base: 0,
+        };
+        assert_eq!(madt.io_apics().collect::<Vec<_>>(), [chip]);
+        let routes: Vec<_> = (0..16).map(|irq| madt.isa_route(irq)).collect();
+        let mut expected: Vec<_> = (0..16).map(edge).collect();
+        expected[0] = edge(2);
+        expected[2] = None;
+        expected[9] = level(9);
+        assert_eq!(routes, expected);
     }
 
     #[test]
