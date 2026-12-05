@@ -20,7 +20,7 @@ use x86_64::structures::idt::{Entry, EntryOptions, InterruptDescriptorTable};
 
 use crate::once::Once;
 use crate::paging::USER_SPACE;
-use crate::{X86_64, apic, backtrace, catch, paging, percpu, shootdown};
+use crate::{X86_64, apic, backtrace, catch, ioapic, paging, percpu, shootdown};
 
 // Each stub sits 16 bytes after the one before it, so that the IDT can find
 // stub n at thisos_trap_stubs + 16n. The .org fails to assemble if a stub
@@ -446,8 +446,11 @@ extern "C" fn trap_entry(frame: &mut TrapFrame) {
         apic::TIMER_VECTOR => Trap::Timer,
         apic::WAKE_VECTOR => Trap::Wake,
         apic::SPURIOUS_VECTOR => Trap::Spurious,
-        vector => Trap::Stray {
-            vector: u32::from(vector.to_le_bytes()[0]),
+        vector => match ioapic::gsi(vector) {
+            Some(gsi) => Trap::Irq { gsi },
+            None => Trap::Stray {
+                vector: u32::from(vector.to_le_bytes()[0]),
+            },
         },
     };
     // init stores the handler before it loads the IDT, the only way here.
@@ -459,6 +462,9 @@ extern "C" fn trap_entry(frame: &mut TrapFrame) {
     // handler, so the next tick waits for iretq or for another thread.
     if matches!(frame.vector, apic::TIMER_VECTOR | apic::WAKE_VECTOR) {
         apic::eoi();
+    }
+    if let Trap::Irq { gsi } = trap {
+        ioapic::acknowledge(gsi);
     }
     handler(trap, frame);
     match frame.vector {

@@ -245,6 +245,21 @@ pub fn id() -> u32 {
     x2apic_id(apic)
 }
 
+/// This CPU's x2APIC ID as CPUID gives it, before [`start`]: leaf 0xB's,
+/// or leaf 1's 8 bits on a CPU without leaf 0xB. [`id`] reads the same
+/// once the APIC is in x2APIC mode.
+pub fn cpuid_id() -> u32 {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    // Leaf 0xB is valid when its first subleaf reports logical processors.
+    if __cpuid(0).eax >= 0xb {
+        let leaf = __cpuid_count(0xb, 0);
+        if leaf.ebx & 0xffff != 0 {
+            return leaf.edx;
+        }
+    }
+    __cpuid(1).ebx >> 24
+}
+
 fn x2apic_id(apic: X2Apic) -> u32 {
     let Ok(id) = u32::try_from(apic.read(ID)) else {
         unreachable!("the x2APIC ID register is 32 bits");

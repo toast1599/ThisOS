@@ -120,6 +120,7 @@ pub fn catch(probe: Probe) {
         Probe::ExecuteNoExecute | Probe::ExecuteUser => 4,
         Probe::SpinUserAccessOpen => 5,
         Probe::NmiWithUserGs => panic!("aarch64 has no NMI or GS base to probe"),
+        Probe::SpinInterruptsOn => panic!("SpinInterruptsOn isn't ported to aarch64"),
     };
     let run = || {
         // SAFETY: thisos_catch saves and restores every callee-saved
@@ -158,7 +159,8 @@ pub fn catch(probe: Probe) {
         | Probe::ExecuteNoExecute
         | Probe::ReadUser
         | Probe::ExecuteUser
-        | Probe::NmiWithUserGs => run(),
+        | Probe::NmiWithUserGs
+        | Probe::SpinInterruptsOn => run(),
     }
 }
 
@@ -170,9 +172,11 @@ pub fn target(probe: Probe) -> Option<u64> {
         Probe::WriteReadOnly => Some(address(&raw const thisos_probe_read_only)),
         Probe::ExecuteNoExecute => Some(address(&raw const thisos_probe_ret)),
         Probe::ReadUser | Probe::ExecuteUser => Some(USER_SPACE.start),
-        Probe::OverflowStack | Probe::Spin | Probe::SpinUserAccessOpen | Probe::NmiWithUserGs => {
-            None
-        }
+        Probe::OverflowStack
+        | Probe::Spin
+        | Probe::SpinInterruptsOn
+        | Probe::SpinUserAccessOpen
+        | Probe::NmiWithUserGs => None,
     }
 }
 

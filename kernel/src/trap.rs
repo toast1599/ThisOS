@@ -129,6 +129,38 @@ mod tests {
         assert!(Arch::irqs_masked());
     }
 
+    // The RTC's periodic interrupt reaches the boot CPU, which runs the
+    // tests, through the IOAPIC. Its interrupt waits in the CPU until the
+    // probe turns interrupts on, so it can't arrive before the probe runs.
+    #[cfg(target_arch = "x86_64")]
+    #[test_case]
+    fn the_rtc_interrupts_on_its_isa_line() {
+        // IRQ 8 keeps its own line on QEMU and the test laptop, and the
+        // expectation can't capture a GSI found at run time.
+        assert_eq!(Arch::isa_gsi(8), Some(8));
+        Arch::without_interrupts(|| {
+            assert!(Arch::open_irq(8));
+            Arch::rtc_periodic(true);
+            testing::expect_trap(|trap| trap == Trap::Irq { gsi: 8 }, Probe::SpinInterruptsOn);
+        });
+        Arch::rtc_periodic(false);
+        Arch::close_irq(8);
+        assert!(Arch::irqs_masked());
+    }
+
+    // A line no ISA IRQ arrives on has no trigger mode or polarity the
+    // kernel knows: GSI 0, on a PC whose IRQ 0 arrives on GSI 2.
+    #[cfg(target_arch = "x86_64")]
+    #[test_case]
+    fn only_isa_lines_open() {
+        let isa = |gsi| (0..16).any(|irq| Arch::isa_gsi(irq) == Some(gsi));
+        let Some(gsi) = (0..=16).find(|&gsi| !isa(gsi)) else {
+            unreachable!("16 IRQs route to at most 16 of the first 17 lines");
+        };
+        assert!(!Arch::open_irq(gsi));
+        assert!(Arch::irqs_masked());
+    }
+
     #[test_case]
     fn trap_stacks_have_guard_pages() {
         let mut count = 0;

@@ -306,6 +306,26 @@ impl Platform for Aarch64 {
         true
     }
 
+    fn isa_gsi(_irq: u8) -> Option<u32> {
+        None
+    }
+
+    fn open_irq(gsi: u32) -> bool {
+        panic!("open_irq({gsi}) isn't ported to aarch64");
+    }
+
+    fn unmask_irq(gsi: u32) {
+        panic!("unmask_irq({gsi}) isn't ported to aarch64");
+    }
+
+    fn close_irq(gsi: u32) {
+        panic!("close_irq({gsi}) isn't ported to aarch64");
+    }
+
+    fn rtc_periodic(on: bool) {
+        panic!("rtc_periodic({on}) isn't ported to aarch64");
+    }
+
     fn translate_active(addr: u64) -> Option<Translation> {
         paging::translate_active(boot::phys_offset(), addr)
     }

@@ -57,6 +57,8 @@ global_asm!(
     "je 6f",
     "cmp rdi, 6",
     "je 7f",
+    "cmp rdi, 7",
+    "je 9f",
     "1:",
     "pause",
     "jmp 1b",
@@ -84,6 +86,9 @@ global_asm!(
     "mov rdx, rsi",
     "shr rdx, 32",
     "wrmsr",
+    "jmp 1b",
+    "9:",
+    "sti",
     "jmp 1b",
     ".globl thisos_catch_landing",
     ".hidden thisos_catch_landing",
@@ -137,6 +142,7 @@ pub fn catch(probe: Probe) {
         Probe::ExecuteNoExecute | Probe::ExecuteUser => 4,
         Probe::SpinUserAccessOpen => 5,
         Probe::NmiWithUserGs => 6,
+        Probe::SpinInterruptsOn => 7,
     };
     if probe == Probe::ExecuteUser {
         assert!(
@@ -161,12 +167,14 @@ pub fn catch(probe: Probe) {
         // written back with the value it holds; the ret, which only returns;
         // and the user probe page, which the read can't change, and which
         // the call can't run, since SMEP is on.
-        // The spin with AC set reaches no memory, and the landing clears AC
-        // again; trap::init checked that the CPU has stac and clac. The NMI
-        // probe runs with interrupts off and reaches no memory after its
-        // SWAPGS, so nothing but its NMI, whose stub swaps by IA32_GS_BASE,
-        // runs on user code's base, and the landing swaps the kernel's back
-        // in. The C ABI clobbers cover rax, rcx, rdx and the flags.
+        // The spins with AC set or after sti reach no memory, and the landing
+        // clears AC again; trap::init checked that the CPU has stac and clac.
+        // An interrupt the sti lets in goes to its handler as in any spin.
+        // The NMI probe runs with interrupts off and reaches no memory after
+        // its SWAPGS, so nothing but its NMI, whose stub swaps by
+        // IA32_GS_BASE, runs on user code's base, and the landing swaps the
+        // kernel's back in. The C ABI clobbers cover rax, rcx, rdx and the
+        // flags.
         unsafe {
             asm!(
                 "call thisos_catch",
@@ -186,6 +194,7 @@ pub fn catch(probe: Probe) {
         Probe::ReadGuardPage
         | Probe::ReadKernel(_)
         | Probe::Spin
+        | Probe::SpinInterruptsOn
         | Probe::SpinUserAccessOpen
         | Probe::WriteReadOnly
         | Probe::ExecuteNoExecute
@@ -208,9 +217,11 @@ pub fn target(probe: Probe) -> Option<u64> {
         Probe::WriteReadOnly => Some(address(&raw const thisos_probe_read_only)),
         Probe::ExecuteNoExecute => Some(address(&raw const thisos_probe_ret)),
         Probe::ReadUser | Probe::ExecuteUser => Some(USER_SPACE.start),
-        Probe::OverflowStack | Probe::Spin | Probe::SpinUserAccessOpen | Probe::NmiWithUserGs => {
-            None
-        }
+        Probe::OverflowStack
+        | Probe::Spin
+        | Probe::SpinInterruptsOn
+        | Probe::SpinUserAccessOpen
+        | Probe::NmiWithUserGs => None,
     }
 }
 

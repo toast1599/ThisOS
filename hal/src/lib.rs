@@ -173,6 +173,10 @@ pub enum Probe {
     OverflowStack,
     /// Spins forever with interrupts as they were.
     Spin,
+    /// Turns interrupts on and spins forever, so that an interrupt that
+    /// came while they were off traps inside the probe. x86_64 only for
+    /// now.
+    SpinInterruptsOn,
     /// Lets the kernel reach user pages, as a user copy does, then spins
     /// forever. Trap handlers must still find [`Cpu::user_access_blocked`],
     /// and the catch blocks user access again when it returns.
@@ -521,6 +525,34 @@ pub trait Platform {
     /// Whether every device line [`Platform::start_irqs`] found is masked,
     /// or `true` where there are none. For tests.
     fn irqs_masked() -> bool;
+
+    /// The line ISA IRQ `irq` arrives on, by GSI, or `None` if it has
+    /// none: an IRQ above 15, one whose line an override gave another IRQ,
+    /// or any IRQ where [`Platform::start_irqs`] found no controller.
+    fn isa_gsi(irq: u8) -> Option<u32>;
+
+    /// Opens line `gsi` to CPU 0, which then traps with [`Trap::Irq`] when
+    /// it signals. A level-triggered line is masked as it traps, until
+    /// [`Platform::unmask_irq`]; an edge-triggered one stays open, since a
+    /// masked line drops edges rather than holding them. Returns `false`,
+    /// leaving the line closed, for a line no ISA IRQ arrives on: only
+    /// ISA's lines have a trigger mode and polarity the kernel knows.
+    /// Panics if `gsi` is past the vectors there are for lines.
+    fn open_irq(gsi: u32) -> bool;
+
+    /// Unmasks line `gsi` after its trap masked it. Panics if no controller
+    /// takes `gsi` or the line isn't open.
+    fn unmask_irq(gsi: u32);
+
+    /// Masks line `gsi` until it is opened again. Panics if no controller
+    /// takes `gsi`.
+    fn close_irq(gsi: u32);
+
+    /// Turns the RTC's periodic interrupt, 1024 times a second on ISA
+    /// IRQ 8, on or off, and clears the one pending. The RTC raises no
+    /// other until the pending one is cleared, so turning it on gives one
+    /// interrupt. For tests.
+    fn rtc_periodic(on: bool);
 
     /// Where `addr` is mapped in the page tables the CPU uses now, or
     /// `None` if it isn't. For tests.
@@ -945,6 +977,11 @@ pub enum Trap {
     /// and arguments, and [`TrapFrame::set_syscall_result`] sets what it
     /// returns.
     Syscall,
+    /// A device line [`Platform::open_irq`] opened signalled.
+    Irq {
+        /// The line, by GSI.
+        gsi: u32,
+    },
     /// An interrupt that went away before the CPU took it, which the
     /// interrupt controller reports in its place: x86_64's spurious vector,
     /// or the GIC's interrupt ID 1023. It needs no end of interrupt.
@@ -979,6 +1016,7 @@ impl fmt::Display for Trap {
             Trap::Stop => write!(f, "stop interrupt"),
             Trap::Syscall => write!(f, "syscall"),
             Trap::Spurious => write!(f, "spurious interrupt"),
+            Trap::Irq { gsi } => write!(f, "interrupt on GSI {gsi}"),
             Trap::Stray { vector } => write!(f, "stray interrupt on vector {vector:#x}"),
             Trap::Other { vector, error } => {
                 write!(f, "exception {vector}, error code {error:#x}")

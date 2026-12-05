@@ -25,6 +25,7 @@ mod pat;
 mod percpu;
 mod pic;
 mod pit;
+mod rtc;
 mod shootdown;
 mod smp;
 mod trap;
@@ -240,6 +241,26 @@ impl Platform for X86_64 {
 
     fn irqs_masked() -> bool {
         ioapic::masked()
+    }
+
+    fn isa_gsi(irq: u8) -> Option<u32> {
+        ioapic::isa_gsi(irq)
+    }
+
+    fn open_irq(gsi: u32) -> bool {
+        ioapic::open(gsi)
+    }
+
+    fn unmask_irq(gsi: u32) {
+        ioapic::unmask(gsi);
+    }
+
+    fn close_irq(gsi: u32) {
+        ioapic::close(gsi);
+    }
+
+    fn rtc_periodic(on: bool) {
+        rtc::periodic(on);
     }
 
     fn translate_active(addr: u64) -> Option<Translation> {
