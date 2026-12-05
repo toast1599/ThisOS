@@ -44,6 +44,12 @@ const LIMIT: u64 = 10;
 /// that alone: they would hold its lock just as the probe's trap tries it.
 static PROBING: AtomicUsize = AtomicUsize::new(NO_PROBE);
 
+/// Whether the running test's probe runs on this CPU. A tick there doesn't
+/// switch threads, since `caught` would end the thread it switched to.
+pub(crate) fn probing() -> bool {
+    PROBING.load(Ordering::Relaxed) == cpu::id()
+}
+
 /// What [`PROBING`] holds while no probe runs.
 const NO_PROBE: usize = usize::MAX;
 
@@ -555,6 +561,25 @@ mod tests {
         STOP.store(true, Ordering::Relaxed);
         thread::wait_for_exits();
         log::info!("{probes} probes caught while the other CPUs trapped");
+    }
+
+    // A tick that switched away from the probe would leave its trap to end
+    // the thread it switched to, which would then resume in the catch. A
+    // tick before the catch may run the thread, which then finds no probe.
+    #[test_case]
+    fn a_probe_keeps_its_cpu() {
+        static RAN_IN_PROBE: AtomicBool = AtomicBool::new(false);
+        RAN_IN_PROBE.store(false, Ordering::Relaxed);
+        thread::spawn(|| {
+            let probing = super::PROBING.load(Ordering::Relaxed) != super::NO_PROBE;
+            RAN_IN_PROBE.store(probing, Ordering::Relaxed);
+        });
+        super::expect_timeout(1, Probe::Spin);
+        assert!(
+            !RAN_IN_PROBE.load(Ordering::Relaxed),
+            "a thread ran on the probe's CPU while it spun"
+        );
+        thread::wait_for_exits();
     }
 
     // Four tests, the last of which expects a panic, so it runs last.
