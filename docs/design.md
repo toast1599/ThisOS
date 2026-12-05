@@ -184,7 +184,7 @@ A process has a handle table, an address space and, once it ends, how it ended: 
 
 ## User-space drivers
 
-Drivers and services contain no unsafe code. MMIO, port I/O and DMA buffers go through one audited crate with safe, typed APIs. Until the IOMMU is used, a driver that can program a device's DMA can still reach any physical memory, so drivers with DMA are trusted that far.
+Drivers and services contain no unsafe code. They reach devices through one crate, `thisos-io`, with safe, typed APIs. Port I/O is a syscall on a handle to a port range, so the crate needs no unsafe code for it; MMIO and DMA buffers, from milestone 6, go through a module of it that is audited and on the unsafe exception list. Until the IOMMU is used, a driver that can program a device's DMA can still reach any physical memory, so drivers with DMA are trusted that far.
 
 ## Milestones
 
@@ -194,15 +194,16 @@ Each milestone ends with QEMU and the laptop doing something they couldn't befor
 2. **Kernel core.** GDT, TSS and IDT; exceptions with trap frames; a frame allocator built from the memory map; page tables owned by the kernel; the heap; the LAPIC timer.
 3. **User mode.** Address spaces, threads, context switching, preemptive round-robin scheduling and syscall entry. `init` loads from the ramdisk, prints through a syscall and exits.
 4. **Handles and IPC.** The per-process handle table, channels that carry handles, shared memory and a wait call. The page-table code's raw-pointer walks run under Miri on the host, over a buffer standing in for physical memory. A log that a kernel thread draws from a ring once the kernel is up, so that code that logs doesn't wait for the serial port with interrupts off. `init` starts two processes that talk to each other.
-5. **User-space drivers.** Interrupts delivered to user space; handles for MMIO and I/O port ranges; serial and i8042 keyboard drivers in user space; a shell that runs programs from the ramdisk.
-6. **Storage.** PCI enumeration in user space, an NVMe driver, a filesystem server and a namespace protocol.
+5. **User-space drivers.** Interrupts delivered to user space through the IOAPIC; handles for I/O port ranges and interrupts, cut from a root resource that `init` holds; a serial driver for COM2 and an i8042 keyboard driver in user space; a console server that draws on the framebuffer below the kernel's log; a shell that runs programs from the ramdisk with arguments. The kernel keeps COM1.
+6. **Storage.** PCI enumeration in user space, handles for MMIO ranges, an NVMe driver, a filesystem server and a namespace protocol.
 7. **std.** A std platform-layer patch over the ABI as it stands then, giving `std::{io, fs, env, process, thread, time}`. An earlier spike showed this route works.
 
 Between milestones 4 and 5, a milestone of its own, **SMP on x86_64**, runs the kernel on every core, so that milestone 5's interrupt delivery and device handles are built for several CPUs from the start. Application processors start from the ACPI MADT ([0011](adr/0011-ap-startup-x86_64.md)); each CPU gets its own trap state ([0012](adr/0012-per-cpu-state.md)), run queue and timer; one big kernel lock, which syscall bodies hold and interrupt handlers, the user-fault path and kernel threads never take (see User mode), covers what the existing object locks don't, and is to be removed path by path where measurements on the laptop show contention; kernel mappings are shot down across CPUs. It ends with `init`'s programs spread over every CPU and IPC round trips measured on one CPU and across two ([0003](adr/0003-ipc-channels.md)). aarch64 stays on one CPU (see Non-goals).
 
+Between milestones 5 and 6, a milestone of its own, **M5 on aarch64**, ports milestone 5 to aarch64. QEMU's virt machine has neither a 16550 UART nor an i8042, so its decision round picks the serial and keyboard devices.
+
 ## Open questions
 
-- The name and API of the audited driver crate. Due at milestone 5.
 - Networking on the laptop: its only network device is Intel CNVi Wi-Fi, so matching QEMU there would need a Wi-Fi driver or a USB Ethernet adapter, which needs xHCI first.
 - Which loader boots riscv64.
 - Nested NMIs on x86_64. An `iretq` inside the NMI handler unblocks NMIs, and a nested one reuses the NMI's IST stack from the top, over the outer frame. Nothing hits this while a stop NMI halts and any other NMI panics, except the one kernel test that catches a self-sent NMI and returns; it needs an answer before the first NMI that returns, such as a perf-counter or watchdog NMI.

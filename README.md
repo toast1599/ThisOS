@@ -26,15 +26,17 @@ flowchart TD
 
     subgraph aarch64 ["aarch64, QEMU only"]
         A["M1-M4 on aarch64<br/>done, no serial port"]
+        B["M5 on aarch64<br/>planned"]
     end
     M4 -. ported .-> A
+    M5 -. ported .-> B
 
     classDef done fill:#bff0cb,stroke:#1a7f37,color:#0a3622
     classDef next fill:#fdeca0,stroke:#9a6700,color:#3d2a00
     classDef planned fill:#dde3e9,stroke:#6e7781,color:#1f2328
     class M1,M2,M3,M4,S,A done
     class M5 next
-    class M6,M7 planned
+    class M6,M7,B planned
 ```
 
 <details>
@@ -92,13 +94,19 @@ Decisions: [ADR 0003](docs/adr/0003-ipc-channels.md) (measurements), [ADR 0011](
 <details>
 <summary>M5: User-space drivers (next)</summary>
 
-Interrupts delivered to user space; handles for MMIO and I/O port ranges; serial and i8042 keyboard drivers in user space; a shell that runs programs from the ramdisk. The name and API of the audited driver crate are still open. See [design.md, User-space drivers](docs/design.md#user-space-drivers).
+Interrupts delivered to user space through the IOAPIC; handles for I/O port ranges and interrupts, cut from a root resource that `init` holds; a serial driver for COM2 and an i8042 keyboard driver in user space, using the `thisos-io` crate; a console server that draws on the framebuffer below the kernel's log; a shell that runs programs from the ramdisk with arguments. The kernel keeps COM1. See [design.md, User-space drivers](docs/design.md#user-space-drivers).
+</details>
+
+<details>
+<summary>M5 on aarch64 (planned)</summary>
+
+Milestone 5 ported to QEMU's virt machine, between M5 and M6. virt has neither a 16550 UART nor an i8042, so its decision round picks the serial and keyboard devices.
 </details>
 
 <details>
 <summary>M6: Storage (planned)</summary>
 
-PCI enumeration in user space, an NVMe driver, a filesystem server and a namespace protocol.
+PCI enumeration in user space, handles for MMIO ranges, an NVMe driver, a filesystem server and a namespace protocol.
 </details>
 
 <details>
