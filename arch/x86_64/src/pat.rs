@@ -101,6 +101,12 @@ impl Msrs {
     }
 }
 
+/// Whether the MTRRs make the 4 KiB frame at `addr` UC. `false` on a CPU
+/// without MTRRs or the PAT, where only the page tables set a type.
+pub fn uncached(addr: u64) -> bool {
+    Msrs::new().is_some_and(|msrs| msrs.uncached(addr))
+}
+
 /// The PAT the boot CPU wrote, which the APs copy.
 static WRITTEN: Once<u64> = Once::new();
 

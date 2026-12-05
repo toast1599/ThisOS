@@ -502,6 +502,13 @@ pub trait Platform {
     /// is the caller's own or isn't running.
     fn send_ipi(cpu: usize, ipi: Ipi);
 
+    /// Finds the interrupt controllers that take device lines, masks every
+    /// line, and tells `report` about each controller and each line that
+    /// signals other than the bus's default. Call it once, before
+    /// interrupts go on. Panics if the tables that list the controllers
+    /// are malformed, or if two controllers claim one line.
+    fn start_irqs(report: &mut dyn FnMut(IrqStart));
+
     /// The timer's frequency from each source the architecture has: the
     /// one the CPU reports, and one measured again against another clock,
     /// with the timer stopped meanwhile. For tests.
@@ -510,6 +517,10 @@ pub trait Platform {
     /// Whether every line of the legacy interrupt controller is masked, or
     /// `true` where there is none. For tests.
     fn legacy_interrupts_masked() -> bool;
+
+    /// Whether every device line [`Platform::start_irqs`] found is masked,
+    /// or `true` where there are none. For tests.
+    fn irqs_masked() -> bool;
 
     /// Where `addr` is mapped in the page tables the CPU uses now, or
     /// `None` if it isn't. For tests.
@@ -772,6 +783,52 @@ pub enum CpuStart {
         /// Its ID.
         id: u32,
     },
+}
+
+/// What [`Platform::start_irqs`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IrqStart {
+    /// An interrupt controller, which takes the lines numbered `gsis`, all
+    /// masked: an IOAPIC on x86_64.
+    Controller {
+        /// Its ID.
+        id: u32,
+        /// The physical address of its registers.
+        address: u64,
+        /// The lines it takes, by global system interrupt number.
+        gsis: Range<u32>,
+    },
+    /// ISA IRQ `irq` arrives on line `gsi`, which signals as `trigger` and
+    /// `polarity` say, in place of ISA's line `irq`, edge-triggered and
+    /// active-high.
+    Override {
+        /// The ISA IRQ.
+        irq: u8,
+        /// The line it arrives on.
+        gsi: u32,
+        /// When the line signals.
+        trigger: Trigger,
+        /// Which level asserts the line.
+        polarity: Polarity,
+    },
+}
+
+/// When a device line signals an interrupt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    /// On a change of level, once per change.
+    Edge,
+    /// For as long as the line is asserted.
+    Level,
+}
+
+/// Which level asserts a device line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Polarity {
+    /// The line is asserted high.
+    High,
+    /// The line is asserted low.
+    Low,
 }
 
 /// What [`Platform::send_ipi`] asks of a CPU.

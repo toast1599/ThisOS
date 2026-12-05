@@ -121,6 +121,9 @@ impl Rank {
     pub const SINKS: Self = Self::new(220, "SINKS");
     /// The log's ring.
     pub const RING: Self = Self::new(230, "RING");
+    /// An IOAPIC's registers, taken from the trap entry to mask a level
+    /// line, and with interrupts off everywhere else.
+    pub const IOAPIC: Self = Self::new(240, "IOAPIC");
 
     const ALL: &[Self] = &[
         Self::TEST_OUTER,
@@ -144,6 +147,7 @@ impl Rank {
         Self::SCHEDULER,
         Self::SINKS,
         Self::RING,
+        Self::IOAPIC,
     ];
 
     const fn new(number: u16, name: &'static str) -> Self {

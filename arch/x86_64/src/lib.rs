@@ -10,12 +10,14 @@
 #[cfg(test)]
 extern crate std;
 
+mod acpi;
 mod apic;
 mod backtrace;
 mod catch;
 mod context;
 mod framebuffer;
 mod heap;
+mod ioapic;
 mod memory;
 mod once;
 mod paging;
@@ -40,8 +42,9 @@ use bootloader_api::info::{FrameBuffer, PixelFormat};
 use once::Once;
 use thisos_frames::Frame;
 use thisos_hal::{
-    BacktraceEnd, BootInfo, Cpu, CpuStart, Framebuffer, HeapStats, Ipi, Platform, Probe, Serial,
-    Stack, TestEnd, TimerFrequencies, TimerFrequency, Translation, TrapHandler, UserProgram,
+    BacktraceEnd, BootInfo, Cpu, CpuStart, Framebuffer, HeapStats, Ipi, IrqStart, Platform, Probe,
+    Serial, Stack, TestEnd, TimerFrequencies, TimerFrequency, Translation, TrapHandler,
+    UserProgram,
 };
 use uart_16550::backend::PioBackend;
 use uart_16550::{BaudRate, Config, Uart16550Tty};
@@ -227,8 +230,16 @@ impl Platform for X86_64 {
         apic::frequencies()
     }
 
+    fn start_irqs(report: &mut dyn FnMut(IrqStart)) {
+        ioapic::start(report);
+    }
+
     fn legacy_interrupts_masked() -> bool {
         pic::masked()
+    }
+
+    fn irqs_masked() -> bool {
+        ioapic::masked()
     }
 
     fn translate_active(addr: u64) -> Option<Translation> {
@@ -431,7 +442,8 @@ pub unsafe fn boot_info(
     // Nothing writes the loader's structure after this, so the rest is
     // read through a shared reference.
     let boot: &'static bootloader_api::BootInfo = boot;
-    smp::record(&boot.memory_regions, boot.rsdp_addr.into_option());
+    acpi::record(boot.rsdp_addr.into_option());
+    smp::record(&boot.memory_regions);
     BootInfo {
         serial,
         framebuffer,

@@ -12,14 +12,14 @@ use core::ptr;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use bootloader_api::info::{MemoryRegion, MemoryRegionKind};
-use thisos_acpi::{HEADER_SIZE, Madt, RSDP_SIZE, State, Xsdt};
+use thisos_acpi::State;
 use thisos_hal::{Cpu, CpuStart};
 use thisos_locks::MAX_CPUS;
 use x86_64::VirtAddr;
 use x86_64::registers::control::{Cr4, Cr4Flags};
 
 use crate::once::Once;
-use crate::{X86_64, apic, paging, percpu, phys_offset, trap, tsc};
+use crate::{X86_64, acpi, apic, paging, percpu, phys_offset, trap, tsc};
 
 /// Each AP's stack, the size of a kernel thread's.
 const STACK_SIZE: usize = 64 * 1024;
@@ -199,14 +199,12 @@ type ApStacks = (paging::Stack, [paging::Stack; 4]);
 /// The running APs' stacks, kept for good.
 static STACKS: Once<[Option<ApStacks>; MAX_CPUS]> = Once::new();
 
-/// The loader's memory map, and the RSDP's address if it found one.
+/// The loader's memory map.
 static REGIONS: Once<&'static [MemoryRegion]> = Once::new();
-static RSDP: Once<Option<u64>> = Once::new();
 
-/// Keeps the loader's memory map and the RSDP's address for [`start`].
-pub fn record(regions: &'static [MemoryRegion], rsdp: Option<u64>) {
+/// Keeps the loader's memory map for [`start`].
+pub fn record(regions: &'static [MemoryRegion]) {
     REGIONS.init(regions);
-    RSDP.init(rsdp);
 }
 
 /// Starts every AP the MADT lists as enabled; see
@@ -218,7 +216,7 @@ pub fn start(
     report: &mut dyn FnMut(CpuStart),
     entry: fn() -> !,
 ) -> usize {
-    let Some(madt) = madt() else {
+    let Some(madt) = acpi::madt() else {
         return 1;
     };
     let bsp = apic::id();
@@ -408,7 +406,7 @@ extern "sysv64" fn ap_main(index: usize) -> ! {
 /// How many CPUs the MADT lists as enabled, the boot CPU among them, or 1
 /// without an MADT; see `Platform::cpus_listed`.
 pub fn listed() -> usize {
-    madt().map_or(1, |madt| {
+    acpi::madt().map_or(1, |madt| {
         madt.cpus()
             .filter(|cpu| cpu.state == State::Enabled)
             .count()
@@ -426,42 +424,6 @@ pub fn running() -> usize {
 /// of range.
 pub fn apic_id(cpu: usize) -> u32 {
     APIC_IDS[cpu].load(Ordering::Relaxed)
-}
-
-/// The MADT, or `None` if the loader found no RSDP or the XSDT lists no
-/// MADT. Panics if a table on the way is malformed.
-fn madt() -> Option<Madt<'static>> {
-    let rsdp = (*RSDP.get()?)?;
-    let xsdt = match thisos_acpi::xsdt_address(firmware_bytes(rsdp, RSDP_SIZE)) {
-        Ok(addr) => addr,
-        Err(e) => panic!("the RSDP at {rsdp:#x} is malformed: {e:?}"),
-    };
-    let table = |addr: u64| match thisos_acpi::table_size(firmware_bytes(addr, HEADER_SIZE)) {
-        Ok(size) => firmware_bytes(addr, size),
-        Err(e) => panic!("the ACPI table at {addr:#x} is malformed: {e:?}"),
-    };
-    let xsdt = match Xsdt::new(table(xsdt)) {
-        Ok(xsdt) => xsdt,
-        Err(e) => panic!("the XSDT at {xsdt:#x} is malformed: {e:?}"),
-    };
-    let addr = xsdt.tables().find(|&addr| {
-        thisos_acpi::signature(firmware_bytes(addr, HEADER_SIZE)) == Some(*b"APIC")
-    })?;
-    match Madt::new(table(addr)) {
-        Ok(madt) => Some(madt),
-        Err(e) => panic!("the MADT at {addr:#x} is malformed: {e:?}"),
-    }
-}
-
-/// `len` bytes of the firmware's ACPI tables at physical address `addr`.
-fn firmware_bytes(addr: u64, len: usize) -> &'static [u8] {
-    // A physical address from the RSDP or a table, reached through the
-    // physical-memory mapping.
-    let start = (phys_offset() + addr).as_ptr::<u8>();
-    // SAFETY: The loader maps all physical memory at phys_offset. The ACPI
-    // tables are in regions the memory map marks as firmware's, which the
-    // frame allocator never hands out, and nothing writes them.
-    unsafe { core::slice::from_raw_parts(start, len) }
 }
 
 /// The four highest Usable frames below [`LOW_END`], highest first.

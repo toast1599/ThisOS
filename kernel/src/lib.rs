@@ -31,9 +31,12 @@ mod trap;
 mod user;
 mod wait;
 
-use thisos_hal::BootInfo;
+use alloc::string::String;
+use core::fmt::Write as _;
+
 #[cfg(test)]
 use thisos_hal::Cpu;
+use thisos_hal::{BootInfo, IrqStart, Platform as _, Polarity, Trigger};
 
 pub use trap::trap;
 
@@ -90,11 +93,46 @@ fn init(boot: BootInfo<Arch>) {
     // Copying the ramdisk takes frames and the heap.
     user::init(boot.ramdisk);
     thread::init();
+    // Before the timer turns interrupts on, so a line firmware left open
+    // can't fire.
+    start_irqs();
     timer::init();
     logger::start();
     // After the drainer, so that each CPU's line shows before the next
     // one's wait.
     cpu::start();
+}
+
+/// Masks every device line, and logs each interrupt controller and, on
+/// one line, the ISA IRQs that arrive elsewhere than their own line.
+fn start_irqs() {
+    let mut overrides = String::new();
+    Arch::start_irqs(&mut |found| match found {
+        IrqStart::Controller { id, address, gsis } => log::info!(
+            "interrupt controller {id} at {address:#x}: GSI {}-{}",
+            gsis.start,
+            gsis.end - 1
+        ),
+        IrqStart::Override {
+            irq,
+            gsi,
+            trigger,
+            polarity,
+        } => {
+            let mode = match (trigger, polarity) {
+                (Trigger::Edge, Polarity::High) => "",
+                (Trigger::Edge, Polarity::Low) => " edge low",
+                (Trigger::Level, Polarity::High) => " level high",
+                (Trigger::Level, Polarity::Low) => " level low",
+            };
+            let comma = if overrides.is_empty() { "" } else { ", " };
+            // Writing to a String can't fail.
+            let _ = write!(overrides, "{comma}irq {irq} -> gsi {gsi}{mode}");
+        }
+    });
+    if !overrides.is_empty() {
+        log::info!("isa overrides: {overrides}");
+    }
 }
 
 /// The kernel binary's main function.

@@ -116,6 +116,12 @@ mod tests {
         assert!(Arch::legacy_interrupts_masked());
     }
 
+    // Firmware may leave IOAPIC lines open, and start_irqs masks them all.
+    #[test_case]
+    fn device_lines_stay_masked() {
+        assert!(Arch::irqs_masked());
+    }
+
     #[test_case]
     fn trap_stacks_have_guard_pages() {
         let mut count = 0;

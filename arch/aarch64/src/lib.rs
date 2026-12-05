@@ -61,8 +61,8 @@ use aarch64_cpu::registers::{DAIF, ReadWriteable, Readable, Writeable};
 use thisos_frames::Frame;
 #[cfg(not(test))]
 use thisos_hal::{
-    BacktraceEnd, Cpu, CpuStart, Framebuffer, HeapStats, Ipi, Platform, Probe, Stack, TestEnd,
-    TimerFrequencies, TimerFrequency, Translation, UserProgram,
+    BacktraceEnd, Cpu, CpuStart, Framebuffer, HeapStats, Ipi, IrqStart, Platform, Probe, Stack,
+    TestEnd, TimerFrequencies, TimerFrequency, Translation, UserProgram,
 };
 
 #[cfg(not(test))]
@@ -293,8 +293,16 @@ impl Platform for Aarch64 {
         }
     }
 
+    // The GIC enables the timer's line alone, and device lines wait for
+    // the port of milestone 5.
+    fn start_irqs(_report: &mut dyn FnMut(IrqStart)) {}
+
     // The GIC is the only interrupt controller.
     fn legacy_interrupts_masked() -> bool {
+        true
+    }
+
+    fn irqs_masked() -> bool {
         true
     }
 
