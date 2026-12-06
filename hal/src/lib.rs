@@ -548,10 +548,9 @@ pub trait Platform {
     /// takes `gsi`.
     fn close_irq(gsi: u32);
 
-    /// Turns the RTC's periodic interrupt, 1024 times a second on ISA
-    /// IRQ 8, on or off, and clears the one pending. The RTC raises no
-    /// other until the pending one is cleared, so turning it on gives one
-    /// interrupt. For tests.
+    /// Turns the RTC's periodic interrupt, twice a second on ISA IRQ 8, on
+    /// or off, and clears the one pending. Turned on, it interrupts within
+    /// half a second, and not again for half a second. For tests.
     fn rtc_periodic(on: bool);
 
     /// Where `addr` is mapped in the page tables the CPU uses now, or

@@ -131,7 +131,8 @@ mod tests {
 
     // The RTC's periodic interrupt reaches the boot CPU, which runs the
     // tests, through the IOAPIC. Its interrupt waits in the CPU until the
-    // probe turns interrupts on, so it can't arrive before the probe runs.
+    // probe turns interrupts on, so it can't arrive before the probe runs,
+    // and the next comes half a second later, after the test turned it off.
     #[cfg(target_arch = "x86_64")]
     #[test_case]
     fn the_rtc_interrupts_on_its_isa_line() {

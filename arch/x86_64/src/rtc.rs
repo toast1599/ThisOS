@@ -10,26 +10,32 @@ const INDEX: u16 = 0x70;
 const DATA: u16 = 0x71;
 const A: u8 = 0x0a;
 const B: u8 = 0x0b;
-/// Reading C clears the pending interrupt, and the RTC raises no other
-/// until it is clear.
+/// Reading C clears the pending interrupt.
 const C: u8 = 0x0c;
-/// Register A's rate select for 1024 Hz, the power-on rate.
-const RATE_1024_HZ: u8 = 6;
+/// Register A's rate select for 2 Hz, the slowest. QEMU's IOAPIC under TCG
+/// delivers every period while PIE is on, not one edge until C is read,
+/// so a test needs time to turn it off before the second.
+const RATE_2_HZ: u8 = 15;
 /// Register B's periodic interrupt enable.
 const PERIODIC: u8 = 1 << 6;
 
-/// Turns the periodic interrupt on at 1024 Hz or off, and clears the
+/// Turns the periodic interrupt on at 2 Hz or off, and clears the
 /// pending one; see `Platform::rtc_periodic`.
 pub fn periodic(on: bool) {
     // A trap between an index write and its data access could move the
     // index.
     X86_64::without_interrupts(|| {
         if on {
-            write(A, read(A) & 0xf0 | RATE_1024_HZ);
+            write(A, read(A) & 0xf0 | RATE_2_HZ);
+            // PF sets every period, PIE or not, and PIE raises an interrupt
+            // at once if PF is set. Clearing C after that would let the
+            // next period raise a second one.
+            read(C);
+            write(B, read(B) | PERIODIC);
+        } else {
+            write(B, read(B) & !PERIODIC);
+            read(C);
         }
-        let b = read(B);
-        write(B, if on { b | PERIODIC } else { b & !PERIODIC });
-        read(C);
     });
 }
 
