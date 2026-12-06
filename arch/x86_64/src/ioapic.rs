@@ -284,14 +284,17 @@ pub fn unmask(gsi: u32) {
             low & !MASKED
         }
     });
-    // start leaves vector 0 in every entry, and open never writes it.
+    // start and close leave vector 0 in an entry, and open never writes it.
     assert_ne!(old & VECTOR, 0, "unmasking GSI {gsi}, which isn't open");
 }
 
-/// Masks line `gsi`; see `Platform::close_irq`.
+/// Masks line `gsi` and leaves its entry as `start` did; see
+/// `Platform::close_irq`.
 pub fn close(gsi: u32) {
     let (chip, line) = open_state().open_chip(gsi);
-    chip.update(REDIRECTION + 2 * line, |low| low | MASKED);
+    // Vector 0 tells unmask that the line is closed, where a mask bit
+    // alone would also mean a level line its trap masked.
+    chip.write(REDIRECTION + 2 * line, MASKED);
 }
 
 /// The state `start` left, for a call that only an open line allows.

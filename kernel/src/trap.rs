@@ -149,6 +149,21 @@ mod tests {
         assert!(Arch::irqs_masked());
     }
 
+    // A late unmask must not reopen a line its owner closed.
+    #[cfg(target_arch = "x86_64")]
+    #[test_case]
+    const UNMASKING_A_CLOSED_LINE_PANICS: crate::testing::ExpectPanic =
+        crate::testing::ExpectPanic {
+            name: "thisos_kernel::trap::tests::unmasking_a_closed_line_panics",
+            run: || {
+                assert!(Arch::open_irq(8));
+                Arch::close_irq(8);
+                Arch::unmask_irq(8);
+            },
+            message: "unmasking GSI 8, which isn't open",
+            after: None,
+        };
+
     // A line no ISA IRQ arrives on has no trigger mode or polarity the
     // kernel knows: GSI 0, on a PC whose IRQ 0 arrives on GSI 2.
     #[cfg(target_arch = "x86_64")]
