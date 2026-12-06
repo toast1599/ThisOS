@@ -26,7 +26,7 @@ impl Waitable {
         match object {
             Object::Channel(endpoint) => Some(Waitable::Channel(endpoint)),
             Object::Process(process) => Some(Waitable::Process(process)),
-            Object::Memory(_) => None,
+            Object::Memory(_) | Object::Resource | Object::Ports(_) => None,
         }
     }
 

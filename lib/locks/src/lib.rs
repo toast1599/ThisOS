@@ -94,6 +94,8 @@ impl Rank {
     pub const HANDLES: Self = Self::new(40, "HANDLES");
     /// A memory object's count of writable and executable mappings.
     pub const USES: Self = Self::new(50, "USES");
+    /// The port ranges cut from the root resource.
+    pub const PORTS: Self = Self::new(55, "PORTS");
     /// A user space's mappings.
     pub const MAPPINGS: Self = Self::new(60, "MAPPINGS");
     /// The kernel's page tables.
@@ -135,6 +137,7 @@ impl Rank {
         Self::CHANNEL,
         Self::HANDLES,
         Self::USES,
+        Self::PORTS,
         Self::MAPPINGS,
         Self::PAGE_TABLES,
         Self::FRAMES,

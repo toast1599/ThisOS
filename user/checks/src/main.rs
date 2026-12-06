@@ -44,8 +44,8 @@ fn main(kernel: Handle<Channel>) -> u64 {
     let mut bytes = Vec::new();
     let handles = ok(kernel.receive(&mut bytes));
     drop(kernel);
-    let Ok([_process, ramdisk]) = <[_; 2]>::try_from(handles) else {
-        panic!("the kernel sent a message without two handles");
+    let Ok([_process, ramdisk, _root]) = <[_; 3]>::try_from(handles) else {
+        panic!("the kernel sent a message without three handles");
     };
     memory_copies();
     the_ramdisk_is_read_only(&ramdisk.cast());

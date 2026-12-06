@@ -22,6 +22,7 @@ mod memory;
 mod paging;
 mod panic;
 mod process;
+mod resource;
 mod status;
 #[cfg(test)]
 mod testing;

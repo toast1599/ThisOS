@@ -39,8 +39,8 @@ fn main(kernel: Handle<Channel>) -> u64 {
     let Ok(cpus) = usize::try_from(u64::from_le_bytes(cpus)) else {
         panic!("the kernel's CPU count doesn't fit a usize");
     };
-    let Ok([_process, ramdisk]) = <[_; 2]>::try_from(handles) else {
-        panic!("the kernel sent init a message without two handles");
+    let Ok([_process, ramdisk, _root]) = <[_; 3]>::try_from(handles) else {
+        panic!("the kernel sent init a message without three handles");
     };
     let ramdisk: Handle<Memory> = ramdisk.cast();
 

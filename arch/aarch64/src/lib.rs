@@ -61,8 +61,8 @@ use aarch64_cpu::registers::{DAIF, ReadWriteable, Readable, Writeable};
 use thisos_frames::Frame;
 #[cfg(not(test))]
 use thisos_hal::{
-    BacktraceEnd, Cpu, CpuStart, Framebuffer, HeapStats, Ipi, IrqStart, Platform, Probe, Stack,
-    TestEnd, TimerFrequencies, TimerFrequency, Translation, UserProgram,
+    BacktraceEnd, Cpu, CpuStart, Framebuffer, HeapStats, Ipi, IrqStart, Platform, PortWidth, Probe,
+    Stack, TestEnd, TimerFrequencies, TimerFrequency, Translation, UserProgram,
 };
 
 #[cfg(not(test))]
@@ -324,6 +324,23 @@ impl Platform for Aarch64 {
 
     fn rtc_periodic(on: bool) {
         panic!("rtc_periodic({on}) isn't ported to aarch64");
+    }
+
+    // The architecture has no I/O ports.
+    #[expect(
+        clippy::single_range_in_vec_init,
+        reason = "one range of every port, not that many ports"
+    )]
+    fn withheld_ports() -> &'static [Range<u32>] {
+        &[0..0x1_0000]
+    }
+
+    fn port_read(port: u16, width: PortWidth) -> u32 {
+        panic!("port_read({port:#x}, {width:?}) isn't ported to aarch64");
+    }
+
+    fn port_write(port: u16, width: PortWidth, value: u32) {
+        panic!("port_write({port:#x}, {width:?}, {value:#x}) isn't ported to aarch64");
     }
 
     fn translate_active(addr: u64) -> Option<Translation> {

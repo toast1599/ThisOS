@@ -22,6 +22,7 @@ use crate::channel::{self, ENDPOINT_RIGHTS, Endpoint};
 use crate::memory::{Mapping, MemoryObject};
 use crate::paging::Space;
 use crate::process::{End, Object, PROCESS_RIGHTS, Process};
+use crate::resource::{self, PortRange, ROOT_RIGHTS};
 use crate::wait::Waitable;
 use crate::{Arch, cpu, frames, logger, paging, thread, wait};
 
@@ -140,9 +141,10 @@ pub fn start_init() {
 /// one handle is the receiving end of a channel whose other end is closed,
 /// where one message waits: its bytes are the number of CPUs running, a
 /// little-endian `u64`, and it carries a handle to the process itself with
-/// [`PROCESS_RIGHTS`] and one to `ramdisk` with [`RAMDISK_RIGHTS`]. The
-/// message is queued before the thread starts, so the program's first
-/// receive needn't wait, even when its thread runs on another CPU at once.
+/// [`PROCESS_RIGHTS`], one to `ramdisk` with [`RAMDISK_RIGHTS`] and one to
+/// the root resource with [`ROOT_RIGHTS`]. The message is queued before
+/// the thread starts, so the program's first receive needn't wait, even
+/// when its thread runs on another CPU at once.
 fn start_with_ramdisk(file: &[u8], ramdisk: Arc<MemoryObject>) -> Result<Arc<Process>, LoadError> {
     let (ours, theirs) = channel::create().map_err(LoadError::Start)?;
     let mut bytes = Vec::new();
@@ -151,7 +153,7 @@ fn start_with_ramdisk(file: &[u8], ramdisk: Arc<MemoryObject>) -> Result<Arc<Pro
         .try_reserve_exact(8)
         .map_err(|_| LoadError::NoMemory)?;
     handles
-        .try_reserve_exact(2)
+        .try_reserve_exact(3)
         .map_err(|_| LoadError::NoMemory)?;
     let cpus = u64::try_from(cpu::count()).unwrap_or(u64::MAX);
     bytes.extend_from_slice(&cpus.to_le_bytes());
@@ -159,6 +161,7 @@ fn start_with_ramdisk(file: &[u8], ramdisk: Arc<MemoryObject>) -> Result<Arc<Pro
     let process = Process::new(program.space).map_err(LoadError::Start)?;
     handles.push((Object::Process(Arc::clone(&process)), PROCESS_RIGHTS));
     handles.push((Object::Memory(ramdisk), RAMDISK_RIGHTS));
+    handles.push((Object::Resource, ROOT_RIGHTS));
     ours.send(|| Ok(Message { bytes, handles }))
         .map_err(LoadError::Start)?;
     start_thread(&process, program.entry, program.stack_top, theirs)?;
@@ -399,9 +402,9 @@ fn syscall(number: u64, args: [u64; 6], big: &mut Big) -> Result<u64, Failure> {
         Syscall::ProcessEnd => target(args[0], Rights::READ)?.exit_status(),
         Syscall::MemoryRead => memory_read(args[0], args[1], args[2], args[3]),
         Syscall::MemoryWrite => memory_write(args[0], args[1], args[2], args[3]),
-        Syscall::PortRangeCreate | Syscall::PortRead | Syscall::PortWrite => {
-            Err(Error::UnknownSyscall)
-        }
+        Syscall::PortRangeCreate => port_range_create(args[0], args[1], args[2], args[3]),
+        Syscall::PortRead => port_read(args[0], args[1], args[2]),
+        Syscall::PortWrite => port_write(args[0], args[1], args[2], args[3]),
     };
     result.map_err(Failure::from)
 }
@@ -623,6 +626,55 @@ fn memory_write(handle_arg: u64, offset: u64, addr: u64, len: u64) -> Result<u64
     } else {
         Err(Error::BadAddress)
     }
+}
+
+/// Cuts `count` ports from `first` from the root resource `root_arg`
+/// names, with the rights in `rights_arg`, as the port-range-create
+/// syscall does, and returns a handle to the range.
+fn port_range_create(root_arg: u64, first: u64, count: u64, rights_arg: u64) -> Result<u64, Error> {
+    let (object, held) = process().get(handle(root_arg)?)?;
+    let Object::Resource = object else {
+        return Err(Error::WrongType);
+    };
+    let wanted = rights(rights_arg)?;
+    if !held.contains(wanted) {
+        return Err(Error::BadRights);
+    }
+    let range = PortRange::cut(first, count)?;
+    let range = Arc::try_new(range).map_err(|_| Error::NoMemory)?;
+    process()
+        .insert(Object::Ports(range), wanted)
+        .map(u64::from)
+}
+
+/// The port range `handle_arg` names, if its handle has `rights`.
+fn ports(handle_arg: u64, rights: Rights) -> Result<Arc<PortRange>, Error> {
+    let (object, held) = process().get(handle(handle_arg)?)?;
+    let Object::Ports(range) = object else {
+        return Err(Error::WrongType);
+    };
+    if !held.contains(rights) {
+        return Err(Error::AccessDenied);
+    }
+    Ok(range)
+}
+
+/// Reads `width_arg` bytes at `offset` in the port range `handle_arg`
+/// names, as the port-read syscall does.
+fn port_read(width_arg: u64, handle_arg: u64, offset: u64) -> Result<u64, Error> {
+    let range = ports(handle_arg, Rights::READ)?;
+    range
+        .read(offset, resource::width(width_arg)?)
+        .map(u64::from)
+}
+
+/// Writes `value` as `width_arg` bytes at `offset` in the port range
+/// `handle_arg` names, as the port-write syscall does.
+fn port_write(width_arg: u64, handle_arg: u64, offset: u64, value: u64) -> Result<u64, Error> {
+    let range = ports(handle_arg, Rights::WRITE)?;
+    range
+        .write(offset, resource::width(width_arg)?, value)
+        .map(|()| 0)
 }
 
 /// Makes a channel, as the channel-create syscall does, and returns its

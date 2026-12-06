@@ -555,6 +555,20 @@ pub trait Platform {
     /// half a second, and not again for half a second. For tests.
     fn rtc_periodic(on: bool);
 
+    /// The I/O ports the root resource never grants, because the kernel
+    /// uses them: every port where the architecture has none.
+    fn withheld_ports() -> &'static [Range<u32>];
+
+    /// Reads `width` from the I/O port `port` and the ones after it that
+    /// the width takes. The kernel reads only ports that
+    /// [`Platform::withheld_ports`] leaves out.
+    fn port_read(port: u16, width: PortWidth) -> u32;
+
+    /// Writes `value` as `width` to the I/O port `port` and the ones after
+    /// it that the width takes, which, as for [`Platform::port_read`],
+    /// aren't withheld. Panics if `value` doesn't fit `width`.
+    fn port_write(port: u16, width: PortWidth, value: u32);
+
     /// Where `addr` is mapped in the page tables the CPU uses now, or
     /// `None` if it isn't. For tests.
     fn translate_active(addr: u64) -> Option<Translation>;
@@ -816,6 +830,28 @@ pub enum CpuStart {
         /// Its ID.
         id: u32,
     },
+}
+
+/// How many bytes an I/O port access moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortWidth {
+    /// A byte.
+    U8,
+    /// Two bytes, little-endian.
+    U16,
+    /// Four bytes, little-endian.
+    U32,
+}
+
+impl PortWidth {
+    /// How many bytes the access moves, which is how many ports it takes.
+    pub fn bytes(self) -> u8 {
+        match self {
+            Self::U8 => 1,
+            Self::U16 => 2,
+            Self::U32 => 4,
+        }
+    }
 }
 
 /// What [`Platform::start_irqs`] found.

@@ -18,6 +18,7 @@ use crate::Lock;
 use crate::channel::Endpoint;
 use crate::memory::MemoryObject;
 use crate::paging::Space;
+use crate::resource::PortRange;
 use crate::{Arch, thread};
 
 /// The rights of a handle to a new process.
@@ -32,6 +33,9 @@ pub enum Object {
     Process(Arc<Process>),
     Memory(Arc<MemoryObject>),
     Channel(Arc<Endpoint>),
+    /// The root resource, which has no state.
+    Resource,
+    Ports(Arc<PortRange>),
 }
 
 fn signals(life: &Life) -> Signals {

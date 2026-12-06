@@ -25,6 +25,7 @@ mod pat;
 mod percpu;
 mod pic;
 mod pit;
+mod ports;
 mod rtc;
 mod shootdown;
 mod smp;
@@ -43,9 +44,9 @@ use bootloader_api::info::{FrameBuffer, PixelFormat};
 use once::Once;
 use thisos_frames::Frame;
 use thisos_hal::{
-    BacktraceEnd, BootInfo, Cpu, CpuStart, Framebuffer, HeapStats, Ipi, IrqStart, Platform, Probe,
-    Serial, Stack, TestEnd, TimerFrequencies, TimerFrequency, Translation, TrapHandler,
-    UserProgram,
+    BacktraceEnd, BootInfo, Cpu, CpuStart, Framebuffer, HeapStats, Ipi, IrqStart, Platform,
+    PortWidth, Probe, Serial, Stack, TestEnd, TimerFrequencies, TimerFrequency, Translation,
+    TrapHandler, UserProgram,
 };
 use uart_16550::backend::PioBackend;
 use uart_16550::{BaudRate, Config, Uart16550Tty};
@@ -261,6 +262,18 @@ impl Platform for X86_64 {
 
     fn rtc_periodic(on: bool) {
         rtc::periodic(on);
+    }
+
+    fn withheld_ports() -> &'static [Range<u32>] {
+        ports::WITHHELD
+    }
+
+    fn port_read(port: u16, width: PortWidth) -> u32 {
+        ports::read(port, width)
+    }
+
+    fn port_write(port: u16, width: PortWidth, value: u32) {
+        ports::write(port, width, value);
     }
 
     fn translate_active(addr: u64) -> Option<Translation> {
