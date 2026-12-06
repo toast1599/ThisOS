@@ -1,4 +1,4 @@
-//! Checks the process-building, memory-copy, send, receive and wait
+//! Checks the process-building, memory-copy, send, receive, wait and port
 //! syscalls from Rust: what they do, and how they fail. A kernel test runs
 //! it as the kernel runs init, and a check that fails panics, which exits
 //! with status 101 after logging where. A normal boot never runs it.
@@ -13,7 +13,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use thisos_rt::{
-    Channel, Error, Handle, Memory, Process, ReceiveError, Rights, Signals, USER_SPACE_END,
+    Channel, Error, Handle, Memory, Process, ReceiveError, Resource, Rights, Signals,
+    USER_SPACE_END,
 };
 
 thisos_rt::entry!(main);
@@ -44,7 +45,7 @@ fn main(kernel: Handle<Channel>) -> u64 {
     let mut bytes = Vec::new();
     let handles = ok(kernel.receive(&mut bytes));
     drop(kernel);
-    let Ok([_process, ramdisk, _root]) = <[_; 3]>::try_from(handles) else {
+    let Ok([_process, ramdisk, root]) = <[_; 3]>::try_from(handles) else {
         panic!("the kernel sent a message without three handles");
     };
     memory_copies();
@@ -55,6 +56,7 @@ fn main(kernel: Handle<Channel>) -> u64 {
     waits_ask_for_signals_their_objects_have();
     short_receives_give_the_message_size();
     no_send_closes_a_cycle_of_endpoints();
+    port_ranges(&root.cast());
     0
 }
 
@@ -316,4 +318,71 @@ fn no_send_closes_a_cycle_of_endpoints() {
         .send(b"", vec![memory(4096).into_unknown()])
         .map_err(|(e, _)| e));
     ok(to_b.send(b"", vec![c.into_unknown()]).map_err(|(e, _)| e));
+}
+
+/// PCI's `CONFIG_ADDRESS`, which reads back what a 4-byte write left in it,
+/// but for reserved bits, and which the kernel doesn't use.
+const CONFIG_ADDRESS: u16 = 0xcf8;
+
+#[cfg(target_arch = "aarch64")]
+fn port_ranges(root: &Handle<Resource>) {
+    let cut = root.ports(CONFIG_ADDRESS, 4, Rights::READ).map(|_| ());
+    assert_eq!(cut, Err(Error::AccessDenied), "a port on aarch64");
+}
+
+#[cfg(target_arch = "x86_64")]
+fn port_ranges(root: &Handle<Resource>) {
+    let rights = Rights::READ | Rights::WRITE | Rights::DUPLICATE;
+    let cut = |first, count, rights| root.ports(first, count, rights).map(|_| ());
+    assert_eq!(cut(0x3f8, 8, rights), Err(Error::AccessDenied), "COM1");
+    assert_eq!(cut(0x3f0, 0, rights), Err(Error::OutOfRange), "no ports");
+    assert_eq!(
+        cut(0xfff0, 0x11, rights),
+        Err(Error::OutOfRange),
+        "past 0xffff"
+    );
+    let all = rights | Rights::EXECUTE;
+    assert_eq!(
+        cut(CONFIG_ADDRESS, 4, all),
+        Err(Error::BadRights),
+        "execute"
+    );
+    let wrong: Handle<Resource> = memory(4096).into_unknown().cast();
+    let cut = wrong.ports(CONFIG_ADDRESS, 4, Rights::READ).map(|_| ());
+    assert_eq!(
+        cut,
+        Err(Error::WrongType),
+        "a memory object cut as the root"
+    );
+    let wrong: Handle<thisos_rt::Ports> = memory(4096).into_unknown().cast();
+    assert_eq!(
+        wrong.read_u8(0),
+        Err(Error::WrongType),
+        "a memory object read"
+    );
+
+    let config = ok(root.ports(CONFIG_ADDRESS, 4, rights));
+    let overlap = root.ports(CONFIG_ADDRESS + 3, 1, rights).map(|_| ());
+    assert_eq!(overlap, Err(Error::Conflict), "a port of a live range");
+    assert_eq!(config.read_u32(1), Err(Error::OutOfRange), "4 bytes at 1");
+    assert_eq!(config.read_u8(4), Err(Error::OutOfRange), "a byte at 4");
+    let old = ok(config.read_u32(0));
+    let value = 0x8000_0010;
+    ok(config.write_u32(0, value));
+    assert_eq!(config.read_u32(0), Ok(value), "CONFIG_ADDRESS read back");
+    ok(config.write_u32(0, old));
+    let read_only = ok(config.duplicate(Rights::READ));
+    assert_eq!(read_only.read_u32(0), Ok(old), "through a read-only handle");
+    assert_eq!(
+        read_only.write_u32(0, 0),
+        Err(Error::AccessDenied),
+        "a write"
+    );
+    let write_only = ok(config.duplicate(Rights::WRITE));
+    assert_eq!(write_only.read_u32(0), Err(Error::AccessDenied), "a read");
+    drop((config, read_only));
+    let held = root.ports(CONFIG_ADDRESS, 4, rights).map(|_| ());
+    assert_eq!(held, Err(Error::Conflict), "a range one handle still holds");
+    drop(write_only);
+    ok(root.ports(CONFIG_ADDRESS, 4, rights));
 }

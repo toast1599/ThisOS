@@ -113,6 +113,15 @@ pub enum Memory {}
 #[derive(Debug)]
 pub enum Channel {}
 
+/// The root resource, which device resources are cut from, as
+/// [`Handle<Resource>`] names it.
+#[derive(Debug)]
+pub enum Resource {}
+
+/// A range of I/O ports, as [`Handle<Ports>`] names it.
+#[derive(Debug)]
+pub enum Ports {}
+
 /// An object of a type the program hasn't claimed, as a message's handles
 /// arrive; [`Handle::cast`] claims one.
 #[derive(Debug)]
@@ -342,6 +351,94 @@ impl Handle<Memory> {
             )
         };
         result(code, 0).map(|_| ())
+    }
+}
+
+impl Handle<Resource> {
+    /// Cuts `count` I/O ports from `first`, with `rights`, which must be
+    /// ones this handle has. No other range holds them until the last
+    /// handle to this one closes. Fails with [`Error::OutOfRange`] for a
+    /// count of 0 or a range past port 0xffff, [`Error::AccessDenied`] for
+    /// a range holding a port the kernel keeps, or [`Error::Conflict`] for
+    /// one that overlaps another range.
+    pub fn ports(&self, first: u16, count: u32, rights: Rights) -> Result<Handle<Ports>, Error> {
+        let value = syscall(
+            Syscall::PortRangeCreate,
+            [
+                u64::from(self.value),
+                u64::from(first),
+                u64::from(count),
+                u64::from(rights.bits()),
+            ],
+        )?;
+        Ok(Handle::from_kernel(value))
+    }
+}
+
+impl Handle<Ports> {
+    /// Reads the byte at port `offset` in the range, where offset 0 is its
+    /// first port. Needs [`Rights::READ`]. Fails with [`Error::OutOfRange`]
+    /// past the range's end.
+    pub fn read_u8(&self, offset: u16) -> Result<u8, Error> {
+        let value = self.read(1, offset)?;
+        let Ok(value) = u8::try_from(value) else {
+            panic!("the kernel read {value:#x} from a byte port");
+        };
+        Ok(value)
+    }
+
+    /// Reads 2 bytes from port `offset` in the range on, as
+    /// [`Handle::read_u8`] does.
+    pub fn read_u16(&self, offset: u16) -> Result<u16, Error> {
+        let value = self.read(2, offset)?;
+        let Ok(value) = u16::try_from(value) else {
+            panic!("the kernel read {value:#x} from 2 ports");
+        };
+        Ok(value)
+    }
+
+    /// Reads 4 bytes from port `offset` in the range on, as
+    /// [`Handle::read_u8`] does.
+    pub fn read_u32(&self, offset: u16) -> Result<u32, Error> {
+        let value = self.read(4, offset)?;
+        let Ok(value) = u32::try_from(value) else {
+            panic!("the kernel read {value:#x} from 4 ports");
+        };
+        Ok(value)
+    }
+
+    /// Writes `value` to port `offset` in the range, where offset 0 is its
+    /// first port. Needs [`Rights::WRITE`]. Fails with
+    /// [`Error::OutOfRange`] past the range's end.
+    pub fn write_u8(&self, offset: u16, value: u8) -> Result<(), Error> {
+        self.write(1, offset, value.into())
+    }
+
+    /// Writes `value` to port `offset` in the range on, as
+    /// [`Handle::write_u8`] does.
+    pub fn write_u16(&self, offset: u16, value: u16) -> Result<(), Error> {
+        self.write(2, offset, value.into())
+    }
+
+    /// Writes `value` to port `offset` in the range on, as
+    /// [`Handle::write_u8`] does.
+    pub fn write_u32(&self, offset: u16, value: u32) -> Result<(), Error> {
+        self.write(4, offset, value.into())
+    }
+
+    fn read(&self, width: u64, offset: u16) -> Result<u64, Error> {
+        syscall(
+            Syscall::PortRead,
+            [width, u64::from(self.value), u64::from(offset)],
+        )
+    }
+
+    fn write(&self, width: u64, offset: u16, value: u64) -> Result<(), Error> {
+        syscall(
+            Syscall::PortWrite,
+            [width, u64::from(self.value), u64::from(offset), value],
+        )
+        .map(|_| ())
     }
 }
 
