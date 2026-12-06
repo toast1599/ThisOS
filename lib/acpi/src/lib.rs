@@ -44,8 +44,6 @@ pub enum Error {
     Malformed(usize),
     /// Two MADT entries that may be started give this APIC ID.
     DuplicateId(u32),
-    /// Two interrupt source overrides name this ISA IRQ.
-    DuplicateOverride(u8),
 }
 
 fn le16(bytes: &[u8], at: usize) -> Option<u16> {
@@ -228,10 +226,18 @@ pub struct Override {
     pub route: Route,
 }
 
-/// The override an MADT entry gives, or `None` if the entry is malformed:
-/// a bus other than ISA, an IRQ ISA doesn't have or a reserved flag value.
-/// Flags that conform to the bus give ISA's edge trigger and high polarity.
-fn parse_override(entry: &[u8]) -> Option<Override> {
+/// An override entry for an ISA IRQ, as the table gives it.
+struct IsaEntry {
+    irq: u8,
+    gsi: u32,
+    /// How the line signals, or `None` if a flag holds a reserved value.
+    mode: Option<(Trigger, Polarity)>,
+}
+
+/// What an override entry says, or `None` for a bus other than ISA or an
+/// IRQ ISA doesn't have. Flags that conform to the bus give ISA's edge
+/// trigger and high polarity.
+fn parse_override(entry: &[u8]) -> Option<IsaEntry> {
     let (&bus, &irq) = (entry.get(2)?, entry.get(3)?);
     let gsi = le32(entry, 4)?;
     let flags = le16(entry, 8)?;
@@ -239,23 +245,30 @@ fn parse_override(entry: &[u8]) -> Option<Override> {
         return None;
     }
     let polarity = match flags & 0b11 {
-        0b00 | 0b01 => Polarity::High,
-        0b11 => Polarity::Low,
-        _ => return None,
+        0b00 | 0b01 => Some(Polarity::High),
+        0b11 => Some(Polarity::Low),
+        _ => None,
     };
     let trigger = match flags >> 2 & 0b11 {
-        0b00 | 0b01 => Trigger::Edge,
-        0b11 => Trigger::Level,
-        _ => return None,
+        0b00 | 0b01 => Some(Trigger::Edge),
+        0b11 => Some(Trigger::Level),
+        _ => None,
     };
-    Some(Override {
+    Some(IsaEntry {
         irq,
-        route: Route {
-            gsi,
-            trigger,
-            polarity,
-        },
+        gsi,
+        mode: trigger.zip(polarity),
     })
+}
+
+/// What an ISA IRQ's override entries say.
+enum Overridden {
+    /// It has none.
+    No,
+    /// It has one, which routes it.
+    To(Route),
+    /// It has one with a reserved flag value, or more than one.
+    Unusable,
 }
 
 /// A checked MADT.
@@ -267,8 +280,9 @@ pub struct Madt<'a> {
 impl<'a> Madt<'a> {
     /// Checks the MADT at the start of `bytes`: its header, that every
     /// entry lies inside it, that each CPU, IOAPIC and override entry is
-    /// long enough and each override well formed, that no two CPUs that may
-    /// be started share an APIC ID, and that no two overrides name one IRQ.
+    /// long enough, and that no two CPUs that may be started share an APIC
+    /// ID. An override the kernel can't use leaves its IRQ without a route
+    /// rather than failing the table, which also lists the CPUs.
     pub fn new(bytes: &'a [u8]) -> Result<Self, Error> {
         let table = table(bytes, *b"APIC")?;
         let entries = table.get(MADT_ENTRIES..).ok_or(Error::Truncated)?;
@@ -289,9 +303,6 @@ impl<'a> Madt<'a> {
             if len < least || at + len > entries.len() {
                 return Err(Error::Malformed(offset));
             }
-            if kind == OVERRIDE && parse_override(&entries[at..at + len]).is_none() {
-                return Err(Error::Malformed(offset));
-            }
             at += len;
         }
         let madt = Self { entries };
@@ -308,12 +319,6 @@ impl<'a> Madt<'a> {
                 .any(|c| c.apic_id == cpu.apic_id)
             {
                 return Err(Error::DuplicateId(cpu.apic_id));
-            }
-        }
-        // isa_route couldn't choose between two routes for one IRQ.
-        for (i, o) in madt.overrides().enumerate() {
-            if madt.overrides().skip(i + 1).any(|other| other.irq == o.irq) {
-                return Err(Error::DuplicateOverride(o.irq));
             }
         }
         Ok(madt)
@@ -368,27 +373,68 @@ impl<'a> Madt<'a> {
         })
     }
 
-    /// Every interrupt source override the table lists, in its order.
-    pub fn overrides(&self) -> impl Iterator<Item = Override> + 'a {
+    /// Every override entry for an ISA IRQ, in the table's order. Entries
+    /// for other buses, or IRQs ISA doesn't have, describe nothing the
+    /// kernel routes, and are left out.
+    fn isa_entries(&self) -> impl Iterator<Item = IsaEntry> + 'a {
         self.entries()
             .filter(|&(kind, _)| kind == OVERRIDE)
             .filter_map(|(_, entry)| parse_override(entry))
     }
 
+    fn overridden(&self, irq: u8) -> Overridden {
+        let mut found = self.isa_entries().filter(|o| o.irq == irq);
+        match (found.next(), found.next()) {
+            (None, _) => Overridden::No,
+            (
+                Some(IsaEntry {
+                    gsi,
+                    mode: Some((trigger, polarity)),
+                    ..
+                }),
+                None,
+            ) => Overridden::To(Route {
+                gsi,
+                trigger,
+                polarity,
+            }),
+            _ => Overridden::Unusable,
+        }
+    }
+
+    /// Every override that routes an ISA IRQ, by IRQ.
+    pub fn overrides(&self) -> impl Iterator<Item = Override> + 'a {
+        let madt = *self;
+        (0..ISA_IRQS).filter_map(move |irq| match madt.overridden(irq) {
+            Overridden::To(route) => Some(Override { irq, route }),
+            Overridden::No | Overridden::Unusable => None,
+        })
+    }
+
+    /// Every ISA IRQ whose overrides can't route it, by IRQ: it has one
+    /// with a reserved flag value, or more than one.
+    pub fn unusable_overrides(&self) -> impl Iterator<Item = u8> + 'a {
+        let madt = *self;
+        (0..ISA_IRQS).filter(move |&irq| matches!(madt.overridden(irq), Overridden::Unusable))
+    }
+
     /// Where ISA IRQ `irq` arrives and how it signals: its override's
     /// route, or else GSI `irq`, edge-triggered and active-high, as ACPI
     /// has ISA IRQs map to the first IOAPIC's inputs. `None` for an IRQ
-    /// above 15, and for one whose GSI an override gives to another IRQ,
-    /// as IRQ 0's override takes IRQ 2's GSI on most PCs.
+    /// above 15, for one in [`Madt::unusable_overrides`], and for one whose
+    /// GSI an override entry, usable or not, gives to another IRQ, as IRQ
+    /// 0's override takes IRQ 2's GSI on most PCs.
     pub fn isa_route(&self, irq: u8) -> Option<Route> {
         if irq >= ISA_IRQS {
             return None;
         }
-        if let Some(o) = self.overrides().find(|o| o.irq == irq) {
-            return Some(o.route);
+        match self.overridden(irq) {
+            Overridden::To(route) => return Some(route),
+            Overridden::Unusable => return None,
+            Overridden::No => {}
         }
         let gsi = u32::from(irq);
-        if self.overrides().any(|o| o.route.gsi == gsi) {
+        if self.isa_entries().any(|o| o.gsi == gsi) {
             return None;
         }
         Some(Route {
@@ -650,32 +696,48 @@ mod tests {
     }
 
     #[test]
-    fn madt_rejects_malformed_io_apics_and_overrides() {
+    fn madt_rejects_short_io_apics_and_overrides() {
         let mut short = io_apic(0, 0xfec0_0000, 0);
         short[1] = 11;
         short.truncate(11);
         let mut short_override = source_override(1, 1, 0);
         short_override[1] = 9;
         short_override.truncate(9);
-        let mut bus = source_override(1, 1, 0);
-        bus[2] = 1;
-        let reserved_polarity = source_override(1, 1, 0b10);
-        let reserved_trigger = source_override(1, 1, 0b1000);
-        let not_isa = source_override(16, 16, 0);
-        for entry in [
-            short,
-            short_override,
-            bus,
-            reserved_polarity,
-            reserved_trigger,
-            not_isa,
-        ] {
+        for entry in [short, short_override] {
             let t = madt(&[entry]);
             assert_eq!(Madt::new(&t).err(), Some(Error::Malformed(MADT_ENTRIES)));
         }
+    }
 
-        let t = madt(&[source_override(0, 2, 0), source_override(0, 0, 0)]);
-        assert_eq!(Madt::new(&t).err(), Some(Error::DuplicateOverride(0)));
+    // Firmware bugs here must not stop the CPUs the same table lists from
+    // starting, so they cost only the IRQs they name.
+    #[test]
+    fn bad_overrides_leave_their_irqs_without_a_route() {
+        let mut other_bus = source_override(1, 9, 0b1111);
+        other_bus[2] = 1;
+        let t = madt(&[
+            local_apic(0, 0, ENABLED),
+            other_bus,
+            source_override(16, 3, 0b1111),
+            source_override(4, 5, 0b10),
+            source_override(6, 6, 0b1000),
+            source_override(0, 2, 0),
+            source_override(0, 0, 0),
+        ]);
+        let madt = Madt::new(&t).unwrap();
+        assert_eq!(madt.cpus().count(), 1);
+        assert_eq!(madt.overrides().collect::<Vec<_>>(), []);
+        assert_eq!(madt.unusable_overrides().collect::<Vec<_>>(), [0, 4, 6]);
+        // Entries for another bus or IRQ 16 are ignored.
+        assert_eq!(madt.isa_route(1), Some(route(1, Edge, High)));
+        assert_eq!(madt.isa_route(3), Some(route(3, Edge, High)));
+        // Reserved flags, and two overrides for IRQ 0.
+        for irq in [4, 6, 0] {
+            assert_eq!(madt.isa_route(irq), None, "IRQ {irq}");
+        }
+        // GSIs that unusable overrides name stay theirs.
+        assert_eq!(madt.isa_route(5), None);
+        assert_eq!(madt.isa_route(2), None);
     }
 
     #[test]

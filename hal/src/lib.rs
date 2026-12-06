@@ -507,10 +507,11 @@ pub trait Platform {
     fn send_ipi(cpu: usize, ipi: Ipi);
 
     /// Finds the interrupt controllers that take device lines, masks every
-    /// line, and tells `report` about each controller and each line that
-    /// signals other than the bus's default. Call it once, before
-    /// interrupts go on. Panics if the tables that list the controllers
-    /// are malformed, or if two controllers claim one line.
+    /// line, and tells `report` about each controller, each line that
+    /// signals other than the bus's default, and each IRQ the tables leave
+    /// without a line. Call it once, before interrupts go on. Panics if the
+    /// tables that list the controllers are malformed, or if two
+    /// controllers claim one line.
     fn start_irqs(report: &mut dyn FnMut(IrqStart));
 
     /// The timer's frequency from each source the architecture has: the
@@ -527,8 +528,9 @@ pub trait Platform {
     fn irqs_masked() -> bool;
 
     /// The line ISA IRQ `irq` arrives on, by GSI, or `None` if it has
-    /// none: an IRQ above 15, one whose line an override gave another IRQ,
-    /// or any IRQ where [`Platform::start_irqs`] found no controller.
+    /// none: an IRQ above 15, one [`IrqStart::Unusable`] named, one whose
+    /// line an override gave another IRQ, or any IRQ where
+    /// [`Platform::start_irqs`] found no controller.
     fn isa_gsi(irq: u8) -> Option<u32>;
 
     /// Opens line `gsi` to CPU 0, which then traps with [`Trap::Irq`] when
@@ -841,6 +843,12 @@ pub enum IrqStart {
         trigger: Trigger,
         /// Which level asserts the line.
         polarity: Polarity,
+    },
+    /// ISA IRQ `irq` has an override with a reserved flag value, or more
+    /// than one, so it has no line.
+    Unusable {
+        /// The ISA IRQ.
+        irq: u8,
     },
 }
 

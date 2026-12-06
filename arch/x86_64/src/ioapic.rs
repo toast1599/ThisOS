@@ -135,8 +135,9 @@ impl State {
 
 static STATE: Once<State> = Once::new();
 
-/// Finds the IOAPICs, masks every line of each, and reports each and the
-/// MADT's ISA overrides; see `Platform::start_irqs`. Runs on the boot CPU.
+/// Finds the IOAPICs, masks every line of each, and reports each, the
+/// MADT's ISA overrides and the IRQs they leave without a route; see
+/// `Platform::start_irqs`. Runs on the boot CPU.
 /// Panics if the ACPI tables are malformed, if the MADT lists more than
 /// [`MAX_CHIPS`], if the MTRRs leave an IOAPIC's registers cached, or if
 /// two take one GSI.
@@ -205,6 +206,9 @@ pub fn start(report: &mut dyn FnMut(IrqStart)) {
                 Polarity::Low => thisos_hal::Polarity::Low,
             },
         });
+    }
+    for irq in madt.unusable_overrides() {
+        report(IrqStart::Unusable { irq });
     }
     let mut routes = [None; 16];
     for (irq, route) in (0..).zip(&mut routes) {

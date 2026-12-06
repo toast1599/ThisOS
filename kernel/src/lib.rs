@@ -103,8 +103,9 @@ fn init(boot: BootInfo<Arch>) {
     cpu::start();
 }
 
-/// Masks every device line, and logs each interrupt controller and, on
-/// one line, the ISA IRQs that arrive elsewhere than their own line.
+/// Masks every device line, and logs each interrupt controller, on one
+/// line the ISA IRQs that arrive elsewhere than their own line, and each
+/// ISA IRQ left without one.
 fn start_irqs() {
     let mut overrides = String::new();
     Arch::start_irqs(&mut |found| match found {
@@ -128,6 +129,9 @@ fn start_irqs() {
             let comma = if overrides.is_empty() { "" } else { ", " };
             // Writing to a String can't fail.
             let _ = write!(overrides, "{comma}irq {irq} -> gsi {gsi}{mode}");
+        }
+        IrqStart::Unusable { irq } => {
+            log::warn!("isa irq {irq}: its overrides are unusable, it has no line");
         }
     });
     if !overrides.is_empty() {
