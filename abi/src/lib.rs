@@ -240,6 +240,35 @@ numbered! {
         /// [`Error::BadAddress`], having written the object's bytes before the
         /// bad page.
         MemoryWrite = 17,
+        /// Makes a port range: as many I/O ports as its third argument from
+        /// the port in its second, cut from the root resource of the handle in
+        /// its first argument, with the [`Rights`] in its fourth, which must
+        /// be ones that handle has. Its value is a handle to the range. No
+        /// other cut overlaps the range while a handle names it. Fails with
+        /// [`Error::BadHandle`], [`Error::WrongType`], [`Error::BadRights`],
+        /// with [`Error::OutOfRange`] for a count of 0 or a range past port
+        /// 0xffff, with [`Error::AccessDenied`] for a range holding a port the
+        /// root resource never grants, with [`Error::Conflict`] for one that
+        /// overlaps a range still named, [`Error::NoHandles`] or
+        /// [`Error::NoMemory`].
+        PortRangeCreate = 18,
+        /// Reads as many bytes as its first argument, 1, 2 or 4, from the port
+        /// at the offset in its third argument in the port range of the handle
+        /// in its second, which needs [`Rights::READ`]. Offset 0 is the
+        /// range's first port. Its value is what it read. Fails with
+        /// [`Error::BadHandle`], [`Error::WrongType`], [`Error::AccessDenied`],
+        /// or with [`Error::OutOfRange`] for another width or an access past
+        /// the range's end.
+        PortRead = 19,
+        /// Writes the value in its fourth argument, as many bytes as its first,
+        /// 1, 2 or 4, to the port at the offset in its third argument in the
+        /// port range of the handle in its second, which needs
+        /// [`Rights::WRITE`]. Offset 0 is the range's first port. Fails with
+        /// [`Error::BadHandle`], [`Error::WrongType`], [`Error::AccessDenied`],
+        /// or with [`Error::OutOfRange`] for another width, a value that
+        /// doesn't fit it, or an access past the range's end, and then writes
+        /// nothing.
+        PortWrite = 20,
     }
 
     /// The syscall's number.
@@ -278,7 +307,8 @@ numbered! {
         /// Rights aren't a subset of the handle's, or have bits that no right
         /// has.
         BadRights = 7,
-        /// A handle lacks a right the syscall needs.
+        /// A handle lacks a right the syscall needs, or a resource asked for
+        /// is one the root resource never grants.
         AccessDenied = 8,
         /// No free memory is left for the request.
         NoMemory = 9,

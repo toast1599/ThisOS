@@ -399,6 +399,9 @@ fn syscall(number: u64, args: [u64; 6], big: &mut Big) -> Result<u64, Failure> {
         Syscall::ProcessEnd => target(args[0], Rights::READ)?.exit_status(),
         Syscall::MemoryRead => memory_read(args[0], args[1], args[2], args[3]),
         Syscall::MemoryWrite => memory_write(args[0], args[1], args[2], args[3]),
+        Syscall::PortRangeCreate | Syscall::PortRead | Syscall::PortWrite => {
+            Err(Error::UnknownSyscall)
+        }
     };
     result.map_err(Failure::from)
 }
