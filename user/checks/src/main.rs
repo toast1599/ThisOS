@@ -347,6 +347,11 @@ fn port_ranges(root: &Handle<Resource>) {
         Err(Error::BadRights),
         "execute"
     );
+    let write_root = ok(root.duplicate(Rights::WRITE));
+    let cut = write_root
+        .ports(CONFIG_ADDRESS, 4, Rights::READ)
+        .map(|_| ());
+    assert_eq!(cut, Err(Error::BadRights), "read from a write-only root");
     let wrong: Handle<Resource> = memory(4096).into_unknown().cast();
     let cut = wrong.ports(CONFIG_ADDRESS, 4, Rights::READ).map(|_| ());
     assert_eq!(
