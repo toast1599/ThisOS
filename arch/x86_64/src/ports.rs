@@ -24,12 +24,14 @@ pub const WITHHELD: &[Range<u32>] = &[
 pub fn read(port: u16, width: PortWidth) -> u32 {
     match width {
         PortWidth::U8 => {
-            // SAFETY: Port I/O touches no memory, and the kernel's own
-            // devices are on ports in WITHHELD, which the kernel never
-            // passes here, so no access changes a device under the kernel.
-            // A device that the access programs to DMA can reach any
-            // memory: design.md's User-space drivers section trusts a
-            // driver that far.
+            // SAFETY: Port I/O touches no memory, and the kernel never
+            // passes a port in WITHHELD here, so no access reaches a device
+            // the kernel drives through ports. Other ports can still change
+            // what the kernel relies on: PCI configuration space can move a
+            // BAR the kernel maps, such as the framebuffer's, chipset
+            // registers can move or disable the IOAPIC, and DMA can reach
+            // any memory. design.md's User-space drivers section trusts a
+            // driver holding such ports with the whole machine.
             let value = unsafe { Port::<u8>::new(port).read() };
             u32::from(value)
         }

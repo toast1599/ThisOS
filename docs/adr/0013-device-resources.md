@@ -25,5 +25,6 @@ Milestone 5 moves drivers to user space, and design.md's User-space drivers sect
 - Each port access costs a syscall. A driver that moves bulk data through ports, such as a PIO disk, would want a batched call, which would be a new syscall and needs no new record.
 - Policy is `init`'s: the kernel checks rights and overlaps, and `init`, or a resource server it delegates to, decides which driver gets which ports.
 - A driver that dies frees its ports when its handles close, so a restarted driver can cut them again; until then a second driver can't reach them.
+- Withholding the kernel's ports doesn't keep a driver from changing what the kernel relies on. PCI configuration space at 0xcf8-0xcff can move a device's BAR, such as the framebuffer's, or turn its decoding off; chipset registers reached through it can move or disable the IOAPIC and HPET; ACPI's fixed-hardware ports can put the machine to sleep or reset it; and a device programmed for DMA can reach any memory. A driver holding such ports is trusted with the whole machine, and `init` decides who gets them.
 - Two drivers can't share a port, so devices that share one, such as the i8042's keyboard and mouse, which share 0x60 and 0x64, have one driver.
 - design.md's Handles and User-space drivers sections have the syscalls and their errors.
