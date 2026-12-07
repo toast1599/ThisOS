@@ -356,11 +356,12 @@ impl Handle<Memory> {
 
 impl Handle<Resource> {
     /// Cuts `count` I/O ports from `first`, with `rights`, which must be
-    /// ones this handle has. No other range holds them until the last
-    /// handle to this one closes. Fails with [`Error::OutOfRange`] for a
-    /// count of 0 or a range past port 0xffff, [`Error::AccessDenied`] for
-    /// a range holding a port the kernel keeps, or [`Error::Conflict`] for
-    /// one that overlaps another range.
+    /// ones this handle has. Needs [`Rights::WRITE`]. No other range holds
+    /// them until the last handle to this one closes. Fails with
+    /// [`Error::OutOfRange`] for a count of 0 or a range past port 0xffff,
+    /// [`Error::AccessDenied`] without [`Rights::WRITE`] or for a range
+    /// holding a port the kernel keeps, or [`Error::Conflict`] for one that
+    /// overlaps another range.
     pub fn ports(&self, first: u16, count: u32, rights: Rights) -> Result<Handle<Ports>, Error> {
         let value = syscall(
             Syscall::PortRangeCreate,

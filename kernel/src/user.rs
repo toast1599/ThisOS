@@ -636,6 +636,10 @@ fn port_range_create(root_arg: u64, first: u64, count: u64, rights_arg: u64) -> 
     let Object::Resource = object else {
         return Err(Error::WrongType);
     };
+    // A rightless root would otherwise still take ports from everyone else.
+    if !held.contains(Rights::WRITE) {
+        return Err(Error::AccessDenied);
+    }
     let wanted = rights(rights_arg)?;
     if !held.contains(wanted) {
         return Err(Error::BadRights);

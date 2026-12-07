@@ -242,13 +242,15 @@ numbered! {
         MemoryWrite = 17,
         /// Makes a port range: as many I/O ports as its third argument from
         /// the port in its second, cut from the root resource of the handle in
-        /// its first argument, with the [`Rights`] in its fourth, which must
-        /// be ones that handle has. Its value is a handle to the range. No
-        /// other cut overlaps the range while a handle names it. Fails with
-        /// [`Error::BadHandle`], [`Error::WrongType`], [`Error::BadRights`],
-        /// with [`Error::OutOfRange`] for a count of 0 or a range past port
-        /// 0xffff, with [`Error::AccessDenied`] for a range holding a port the
-        /// root resource never grants, with [`Error::Conflict`] for one that
+        /// its first argument, which needs [`Rights::WRITE`], with the
+        /// [`Rights`] in its fourth, which must be ones that handle has. Its
+        /// value is a handle to the range. No other cut overlaps the range
+        /// while a handle names it. Fails with [`Error::BadHandle`],
+        /// [`Error::WrongType`], [`Error::BadRights`], with
+        /// [`Error::AccessDenied`] if the handle lacks [`Rights::WRITE`] or
+        /// for a range holding a port the root resource never grants, with
+        /// [`Error::OutOfRange`] for a count of 0 or a range past port
+        /// 0xffff, with [`Error::Conflict`] for one that
         /// overlaps a range still named, [`Error::NoHandles`] or
         /// [`Error::NoMemory`].
         PortRangeCreate = 18,
