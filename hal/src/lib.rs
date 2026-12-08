@@ -528,7 +528,8 @@ pub trait Platform {
     fn irqs_masked() -> bool;
 
     /// The line ISA IRQ `irq` arrives on, by GSI, or `None` if it has
-    /// none: an IRQ above 15, one [`IrqStart::Unusable`] named, one whose
+    /// none: an IRQ above 15, one [`IrqStart::Unusable`] or
+    /// [`IrqStart::NoLine`] named, one whose
     /// line an override gave another IRQ, or any IRQ where
     /// [`Platform::start_irqs`] found no controller.
     fn isa_gsi(irq: u8) -> Option<u32>;
@@ -889,6 +890,14 @@ pub enum IrqStart {
     Unusable {
         /// The ISA IRQ.
         irq: u8,
+    },
+    /// ISA IRQ `irq` arrives on line `gsi`, which no controller takes or
+    /// which has no vector, so it has no line.
+    NoLine {
+        /// The ISA IRQ.
+        irq: u8,
+        /// The line it would arrive on.
+        gsi: u32,
     },
 }
 

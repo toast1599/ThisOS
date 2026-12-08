@@ -212,7 +212,19 @@ pub fn start(report: &mut dyn FnMut(IrqStart)) {
     }
     let mut routes = [None; 16];
     for (irq, route) in (0..).zip(&mut routes) {
-        *route = madt.isa_route(irq);
+        // A route to a line the kernel can't open would let
+        // interrupt_create reach open's panics.
+        *route = madt.isa_route(irq).filter(|route| {
+            let gsis = chips.iter().flatten().map(|chip| &chip.gsis);
+            let found = has_line(gsis, route.gsi);
+            if !found {
+                report(IrqStart::NoLine {
+                    irq,
+                    gsi: route.gsi,
+                });
+            }
+            found
+        });
     }
     // Compatibility-format entries name the destination in 8 bits, and
     // a larger ID needs interrupt remapping. The APIC isn't on yet.
@@ -225,6 +237,13 @@ pub fn start(report: &mut dyn FnMut(IrqStart)) {
         routes,
         boot_cpu,
     });
+}
+
+/// Whether one of the IOAPICs taking `gsis` takes line `gsi`, and the line
+/// has a vector before the spurious one.
+fn has_line<'a>(mut gsis: impl Iterator<Item = &'a Range<u32>>, gsi: u32) -> bool {
+    let vector = gsi.checked_add(VECTOR_BASE);
+    vector.is_some_and(|vector| vector < VECTOR_END) && gsis.any(|gsis| gsis.contains(&gsi))
 }
 
 /// Whether every line of every IOAPIC is masked; see
@@ -327,4 +346,22 @@ pub fn acknowledge(gsi: u32) {
         });
     }
     apic::eoi();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_needs_an_ioapic_and_a_vector() {
+        let chips = [0..24, 24..48];
+        let has = |gsi| has_line(chips.iter(), gsi);
+        assert!(has(0) && has(23) && has(47));
+        assert!(!has(48) && !has(u32::MAX));
+        let big = [Range { start: 0, end: 240 }];
+        let last = VECTOR_END - VECTOR_BASE - 1;
+        assert!(has_line(big.iter(), last));
+        assert!(!has_line(big.iter(), last + 1));
+        assert!(!has_line([].iter(), 0));
+    }
 }

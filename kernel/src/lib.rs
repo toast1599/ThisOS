@@ -135,6 +135,9 @@ fn start_irqs() {
         IrqStart::Unusable { irq } => {
             log::warn!("isa irq {irq}: its overrides are unusable, it has no line");
         }
+        IrqStart::NoLine { irq, gsi } => {
+            log::warn!("isa irq {irq}: gsi {gsi} has no IOAPIC line or vector, it has no line");
+        }
     });
     if !overrides.is_empty() {
         log::info!("isa overrides: {overrides}");
