@@ -405,6 +405,7 @@ fn syscall(number: u64, args: [u64; 6], big: &mut Big) -> Result<u64, Failure> {
         Syscall::PortRangeCreate => port_range_create(args[0], args[1], args[2], args[3]),
         Syscall::PortRead => port_read(args[0], args[1], args[2]),
         Syscall::PortWrite => port_write(args[0], args[1], args[2], args[3]),
+        Syscall::InterruptCreate | Syscall::InterruptAck => Err(Error::UnknownSyscall),
     };
     result.map_err(Failure::from)
 }

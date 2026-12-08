@@ -182,9 +182,10 @@ numbered! {
         /// [`Error::BadHandle`], [`Error::WrongType`] for an object that has
         /// no signals, [`Error::AccessDenied`], with [`Error::BadSignals`] for
         /// an item that wants no signal, or one its object doesn't have
-        /// ([`Signals::ENDPOINT`], [`Signals::PROCESS`]), or for no items and
-        /// a timeout of `u64::MAX`, [`Error::NoMemory`], or with
-        /// [`Error::TimedOut`] once the time has passed with no wanted signal.
+        /// ([`Signals::ENDPOINT`], [`Signals::PROCESS`],
+        /// [`Signals::INTERRUPT`]), or for no items and a timeout of
+        /// `u64::MAX`, [`Error::NoMemory`], or with [`Error::TimedOut`] once
+        /// the time has passed with no wanted signal.
         Wait = 11,
         /// Makes a process with an empty address space and no thread. Its
         /// value is a handle to it with [`Rights::READ`], [`Rights::WRITE`],
@@ -271,6 +272,30 @@ numbered! {
         /// doesn't fit it, or an access past the range's end, and then writes
         /// nothing.
         PortWrite = 20,
+        /// Makes an interrupt object for the ISA IRQ in its second argument,
+        /// cut from the root resource of the handle in its first argument,
+        /// which needs [`Rights::WRITE`], with the [`Rights`] in its third,
+        /// which must be ones that handle has. Its value is a handle to the
+        /// object. While a handle names it, the IRQ's line is open and no
+        /// other object has it, and each time the line signals, the object
+        /// gets [`Signals::TRIGGERED`] until [`Syscall::InterruptAck`]. Fails
+        /// with [`Error::BadHandle`], [`Error::WrongType`],
+        /// [`Error::BadRights`], with [`Error::AccessDenied`] if the handle
+        /// lacks [`Rights::WRITE`] or for an IRQ the root resource never
+        /// grants, with [`Error::OutOfRange`] for an IRQ above 15 or one with
+        /// no line on this machine, with [`Error::Conflict`] for an IRQ
+        /// another object still has, [`Error::NoHandles`] or
+        /// [`Error::NoMemory`].
+        InterruptCreate = 21,
+        /// Acknowledges the interrupt of the interrupt object of the handle
+        /// in its first argument, which needs [`Rights::WRITE`]: clears
+        /// [`Signals::TRIGGERED`] and unmasks the line, which a
+        /// level-triggered line's interrupt masked. If the line signalled
+        /// again while the signal was set, the signal stays, and the next
+        /// acknowledgement clears it. Without the signal it does nothing.
+        /// Fails with [`Error::BadHandle`], [`Error::WrongType`] or
+        /// [`Error::AccessDenied`].
+        InterruptAck = 22,
     }
 
     /// The syscall's number.
@@ -316,11 +341,12 @@ numbered! {
         NoMemory = 9,
         /// An address range overlaps a mapping.
         AddressInUse = 10,
-        /// A size or length is 0 or not a multiple of 4096, or a range runs
-        /// past the end of its object.
+        /// A size or length is 0 or not a multiple of 4096, a range runs
+        /// past the end of its object, or an IRQ has no line.
         OutOfRange = 11,
-        /// The object's other mappings forbid this one: no object is mapped
-        /// writable and executable at once.
+        /// The object's other mappings forbid this one, since no object is
+        /// mapped writable and executable at once, or another object holds a
+        /// port or IRQ asked for.
         Conflict = 12,
         /// A handle names an object of another type than the syscall takes.
         WrongType = 13,
@@ -409,7 +435,7 @@ impl BitOr for Rights {
 }
 
 /// What [`Syscall::Wait`] waits for: states of an object that can come and
-/// go. Channel endpoints and processes have signals.
+/// go. Channel endpoints, processes and interrupt objects have signals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Signals(u32);
 
@@ -425,14 +451,19 @@ impl Signals {
     /// The process has ended, and its handles are closed and its memory
     /// freed. It stays set.
     pub const ENDED: Signals = Signals(1 << 3);
+    /// The interrupt object's line signalled, and the interrupt hasn't
+    /// been acknowledged.
+    pub const TRIGGERED: Signals = Signals(1 << 4);
     /// Every signal.
-    pub const ALL: Signals = Signals((1 << 4) - 1);
+    pub const ALL: Signals = Signals((1 << 5) - 1);
     /// The signals a channel endpoint has.
     pub const ENDPOINT: Signals = Signals::READABLE
         .union(Signals::WRITABLE)
         .union(Signals::PEER_CLOSED);
     /// The signals a process has.
     pub const PROCESS: Signals = Signals::ENDED;
+    /// The signals an interrupt object has.
+    pub const INTERRUPT: Signals = Signals::TRIGGERED;
 
     /// The signals with these bits, or `None` if a bit has no signal.
     pub const fn from_bits(bits: u32) -> Option<Signals> {
