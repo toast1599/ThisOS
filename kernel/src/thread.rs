@@ -933,16 +933,31 @@ mod tests {
         after: Some(|| thisos_locks::spinning(0) == Some(Rank::TEST_OUTER)),
     };
 
-    // CPU 1 runs the holder once in 121 ticks, 1.21 s, and preempts it
-    // holding the lock nearly every time, so CPU 0 spins past the limit's
-    // second on a holder that isn't running.
+    // The holder keeps the lock for 1.5 s, and CPU 1 runs it once in 121
+    // ticks, 1.21 s, so CPU 0 spins past the limit's second on a holder
+    // that isn't running. One take and one release: a holder that let go
+    // and retook the lock at once could win every race for it, as the
+    // lock isn't fair, and CPU 0 would spin until the watchdog.
     #[test_case]
     fn a_spin_waits_out_a_preempted_holder() {
         static STOP: AtomicBool = AtomicBool::new(false);
+        static HELD: AtomicBool = AtomicBool::new(false);
         if !testing::several_cpus() {
             return;
         }
         STOP.store(false, Ordering::Relaxed);
+        HELD.store(false, Ordering::Relaxed);
+        spawn_on(1, || {
+            let _held = OUTER.lock();
+            HELD.store(true, Ordering::Release);
+            let end = timer::ticks() + 3 * u64::from(timer::HZ) / 2;
+            while timer::ticks() < end {
+                spin_loop();
+            }
+        });
+        spin_until("the holder to take the lock", || {
+            HELD.load(Ordering::Acquire)
+        });
         for _ in 0..120 {
             spawn_on(1, || {
                 while !STOP.load(Ordering::Relaxed) {
@@ -950,26 +965,14 @@ mod tests {
                 }
             });
         }
-        spawn_on(1, || {
-            while !STOP.load(Ordering::Relaxed) {
-                let _held = OUTER.lock();
-                for _ in 0..10_000 {
-                    spin_loop();
-                }
-            }
-        });
-        let end = timer::ticks() + 3 * u64::from(timer::HZ);
-        let mut longest = 0;
-        while timer::ticks() < end {
-            let started = timer::ticks();
-            drop(OUTER.lock());
-            longest = longest.max(timer::ticks() - started);
-        }
+        let started = timer::ticks();
+        drop(OUTER.lock());
+        let spun = timer::ticks() - started;
         STOP.store(true, Ordering::Relaxed);
         wait_for_exits();
         assert!(
-            longest > u64::from(timer::HZ),
-            "the longest spin took {longest} ticks, so none outlasted the limit"
+            spun > u64::from(timer::HZ),
+            "the spin took {spun} ticks, so it didn't outlast the limit"
         );
     }
 
