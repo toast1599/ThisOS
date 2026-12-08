@@ -122,6 +122,10 @@ pub enum Resource {}
 #[derive(Debug)]
 pub enum Ports {}
 
+/// An ISA IRQ's line, as [`Handle<Interrupt>`] names it.
+#[derive(Debug)]
+pub enum Interrupt {}
+
 /// An object of a type the program hasn't claimed, as a message's handles
 /// arrive; [`Handle::cast`] claims one.
 #[derive(Debug)]
@@ -373,6 +377,36 @@ impl Handle<Resource> {
             ],
         )?;
         Ok(Handle::from_kernel(value))
+    }
+
+    /// Cuts an interrupt object for ISA IRQ `irq`, with `rights`, which
+    /// must be ones this handle has. Needs [`Rights::WRITE`]. The line is
+    /// open, and no other object has it, until the last handle to this one
+    /// closes; each time it signals, the object gets
+    /// [`Signals::TRIGGERED`] until [`Handle::ack`]. Fails with
+    /// [`Error::OutOfRange`] for an IRQ above 15 or one with no line,
+    /// [`Error::AccessDenied`] without [`Rights::WRITE`] or for an IRQ the
+    /// kernel keeps, or [`Error::Conflict`] for one another object has.
+    pub fn interrupt(&self, irq: u8, rights: Rights) -> Result<Handle<Interrupt>, Error> {
+        let value = syscall(
+            Syscall::InterruptCreate,
+            [
+                u64::from(self.value),
+                u64::from(irq),
+                u64::from(rights.bits()),
+            ],
+        )?;
+        Ok(Handle::from_kernel(value))
+    }
+}
+
+impl Handle<Interrupt> {
+    /// Clears [`Signals::TRIGGERED`] and unmasks the line, once the device
+    /// is serviced. Needs [`Rights::WRITE`]. If the line signalled again
+    /// while the signal was set, the signal stays until the next call.
+    /// Without the signal it does nothing.
+    pub fn ack(&self) -> Result<(), Error> {
+        syscall(Syscall::InterruptAck, [u64::from(self.value)]).map(|_| ())
     }
 }
 
@@ -662,10 +696,11 @@ impl<'a> WaitItem<'a> {
 /// checks, and no items waits out the timeout. Fails with
 /// [`Error::TimedOut`] when the timeout passes, and with
 /// [`Error::TooLong`] for more than [`MAX_WAIT_ITEMS`] items. Each handle
-/// needs [`Rights::READ`]; channel endpoints and processes have signals,
-/// and each item wants at least one, all of them its object's:
-/// [`Signals::ENDPOINT`] or [`Signals::PROCESS`], or the wait fails with
-/// [`Error::BadSignals`], as it does with no items and no timeout.
+/// needs [`Rights::READ`]; channel endpoints, processes and interrupt
+/// objects have signals, and each item wants at least one, all of them its
+/// object's: [`Signals::ENDPOINT`], [`Signals::PROCESS`] or
+/// [`Signals::INTERRUPT`], or the wait fails with [`Error::BadSignals`],
+/// as it does with no items and no timeout.
 pub fn wait(items: &mut [WaitItem<'_>], timeout: Option<Duration>) -> Result<usize, Error> {
     if items.len() > MAX_WAIT_ITEMS {
         return Err(Error::TooLong);

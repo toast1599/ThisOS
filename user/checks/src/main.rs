@@ -1,7 +1,8 @@
-//! Checks the process-building, memory-copy, send, receive, wait and port
-//! syscalls from Rust: what they do, and how they fail. A kernel test runs
-//! it as the kernel runs init, and a check that fails panics, which exits
-//! with status 101 after logging where. A normal boot never runs it.
+//! Checks the process-building, memory-copy, send, receive, wait, port and
+//! interrupt syscalls from Rust: what they do, and how they fail. A kernel
+//! test runs it as the kernel runs init, and a check that fails panics,
+//! which exits with status 101 after logging where. A normal boot never
+//! runs it.
 
 #![no_std]
 #![no_main]
@@ -56,7 +57,9 @@ fn main(kernel: Handle<Channel>) -> u64 {
     waits_ask_for_signals_their_objects_have();
     short_receives_give_the_message_size();
     no_send_closes_a_cycle_of_endpoints();
-    port_ranges(&root.cast());
+    let root = root.cast();
+    port_ranges(&root);
+    interrupts(&root);
     0
 }
 
@@ -393,4 +396,78 @@ fn port_ranges(root: &Handle<Resource>) {
     assert_eq!(held, Err(Error::Conflict), "a range one handle still holds");
     drop(write_only);
     ok(root.ports(CONFIG_ADDRESS, 4, rights));
+}
+
+/// COM2's IRQ, which no device on QEMU or the test laptop raises: neither
+/// has a COM2.
+const COM2_IRQ: u8 = 3;
+
+#[cfg(target_arch = "aarch64")]
+fn interrupts(root: &Handle<Resource>) {
+    let cut = root.interrupt(COM2_IRQ, Rights::READ).map(|_| ());
+    assert_eq!(cut, Err(Error::AccessDenied), "an IRQ on aarch64");
+    let cut = root.interrupt(16, Rights::READ).map(|_| ());
+    assert_eq!(cut, Err(Error::OutOfRange), "IRQ 16 on aarch64");
+}
+
+#[cfg(target_arch = "x86_64")]
+fn interrupts(root: &Handle<Resource>) {
+    let rights = Rights::READ | Rights::WRITE | Rights::DUPLICATE;
+    let cut = |irq, rights| root.interrupt(irq, rights).map(|_| ());
+    for (irq, what) in [(0, "the PIT's"), (4, "COM1's"), (8, "the RTC's")] {
+        assert_eq!(cut(irq, rights), Err(Error::AccessDenied), "{what} IRQ");
+    }
+    assert_eq!(cut(16, rights), Err(Error::OutOfRange), "IRQ 16");
+    // IRQ 0 takes IRQ 2's line on QEMU and the test laptop.
+    assert_eq!(cut(2, rights), Err(Error::OutOfRange), "IRQ 2");
+    assert_eq!(
+        cut(COM2_IRQ, rights | Rights::EXECUTE),
+        Err(Error::BadRights),
+        "execute"
+    );
+    let read_root = ok(root.duplicate(Rights::READ));
+    let cut_read = read_root.interrupt(COM2_IRQ, Rights::READ).map(|_| ());
+    assert_eq!(
+        cut_read,
+        Err(Error::AccessDenied),
+        "a cut from a read-only root"
+    );
+    let wrong: Handle<thisos_rt::Interrupt> = memory(4096).into_unknown().cast();
+    assert_eq!(wrong.ack(), Err(Error::WrongType), "a memory object acked");
+
+    let now = Some(core::time::Duration::ZERO);
+    let com2 = ok(root.interrupt(COM2_IRQ, rights));
+    assert_eq!(cut(COM2_IRQ, rights), Err(Error::Conflict), "a held IRQ");
+    assert_eq!(
+        com2.wait(Signals::TRIGGERED, now),
+        Err(Error::TimedOut),
+        "a line with no device"
+    );
+    assert_eq!(
+        com2.wait(Signals::READABLE, now),
+        Err(Error::BadSignals),
+        "READABLE on an interrupt"
+    );
+    assert_eq!(com2.ack(), Ok(()), "an ack with no signal");
+    assert_eq!(
+        com2.wait(Signals::TRIGGERED, now),
+        Err(Error::TimedOut),
+        "a line acked with no signal"
+    );
+    let read_only = ok(com2.duplicate(Rights::READ));
+    assert_eq!(read_only.ack(), Err(Error::AccessDenied), "an ack");
+    let write_only = ok(com2.duplicate(Rights::WRITE));
+    assert_eq!(
+        write_only.wait(Signals::TRIGGERED, now),
+        Err(Error::AccessDenied),
+        "a wait"
+    );
+    drop((com2, read_only));
+    assert_eq!(
+        cut(COM2_IRQ, rights),
+        Err(Error::Conflict),
+        "an IRQ one handle still holds"
+    );
+    drop(write_only);
+    ok(root.interrupt(COM2_IRQ, rights));
 }
