@@ -533,6 +533,10 @@ pub trait Platform {
     /// [`Platform::start_irqs`] found no controller.
     fn isa_gsi(irq: u8) -> Option<u32>;
 
+    /// The ISA IRQs the root resource never grants, because the kernel
+    /// drives their devices: every one where the architecture has none.
+    fn withheld_irqs() -> &'static [u8];
+
     /// Opens line `gsi` to CPU 0, which then traps with [`Trap::Irq`] when
     /// it signals. A level-triggered line is masked as it traps, until
     /// [`Platform::unmask_irq`]; an edge-triggered one stays open, since a

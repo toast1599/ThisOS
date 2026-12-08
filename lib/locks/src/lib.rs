@@ -117,6 +117,9 @@ impl Rank {
     pub const PROCESS_END: Self = Self::new(200, "PROCESS_END");
     /// The test harness's expected trap, taken from the trap handler.
     pub const TEST_EXPECTED: Self = Self::new(205, "TEST_EXPECTED");
+    /// An ISA IRQ's interrupt object: its signal and its waiters. Taken
+    /// with interrupts off, since the line's trap takes it.
+    pub const LINES: Self = Self::new(207, "LINES");
     /// The scheduler.
     pub const SCHEDULER: Self = Self::new(210, "SCHEDULER");
     /// The log's serial port and console.
@@ -147,6 +150,7 @@ impl Rank {
         Self::TEST_LATE,
         Self::PROCESS_END,
         Self::TEST_EXPECTED,
+        Self::LINES,
         Self::SCHEDULER,
         Self::SINKS,
         Self::RING,

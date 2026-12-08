@@ -17,6 +17,7 @@ mod channel;
 mod cpu;
 mod frames;
 mod heap;
+mod interrupt;
 mod logger;
 mod memory;
 mod paging;

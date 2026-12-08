@@ -19,6 +19,7 @@ use thisos_locks::Rank;
 
 use crate::Lock;
 use crate::channel::{self, ENDPOINT_RIGHTS, Endpoint};
+use crate::interrupt::Interrupt;
 use crate::memory::{Mapping, MemoryObject};
 use crate::paging::Space;
 use crate::process::{End, Object, PROCESS_RIGHTS, Process};
@@ -405,7 +406,11 @@ fn syscall(number: u64, args: [u64; 6], big: &mut Big) -> Result<u64, Failure> {
         Syscall::PortRangeCreate => port_range_create(args[0], args[1], args[2], args[3]),
         Syscall::PortRead => port_read(args[0], args[1], args[2]),
         Syscall::PortWrite => port_write(args[0], args[1], args[2], args[3]),
-        Syscall::InterruptCreate | Syscall::InterruptAck => Err(Error::UnknownSyscall),
+        Syscall::InterruptCreate => interrupt_create(args[0], args[1], args[2]),
+        Syscall::InterruptAck => interrupt(args[0], Rights::WRITE).map(|interrupt| {
+            interrupt.ack();
+            0
+        }),
     };
     result.map_err(Failure::from)
 }
@@ -629,15 +634,15 @@ fn memory_write(handle_arg: u64, offset: u64, addr: u64, len: u64) -> Result<u64
     }
 }
 
-/// Cuts `count` ports from `first` from the root resource `root_arg`
-/// names, with the rights in `rights_arg`, as the port-range-create
-/// syscall does, and returns a handle to the range.
-fn port_range_create(root_arg: u64, first: u64, count: u64, rights_arg: u64) -> Result<u64, Error> {
+/// The rights in `rights_arg`, for a resource cut from the root resource
+/// `root_arg` names, if its handle may cut one with them.
+fn cut_rights(root_arg: u64, rights_arg: u64) -> Result<Rights, Error> {
     let (object, held) = process().get(handle(root_arg)?)?;
     let Object::Resource = object else {
         return Err(Error::WrongType);
     };
-    // A rightless root would otherwise still take ports from everyone else.
+    // A rightless root would otherwise still take resources from everyone
+    // else.
     if !held.contains(Rights::WRITE) {
         return Err(Error::AccessDenied);
     }
@@ -645,6 +650,14 @@ fn port_range_create(root_arg: u64, first: u64, count: u64, rights_arg: u64) -> 
     if !held.contains(wanted) {
         return Err(Error::BadRights);
     }
+    Ok(wanted)
+}
+
+/// Cuts `count` ports from `first` from the root resource `root_arg`
+/// names, with the rights in `rights_arg`, as the port-range-create
+/// syscall does, and returns a handle to the range.
+fn port_range_create(root_arg: u64, first: u64, count: u64, rights_arg: u64) -> Result<u64, Error> {
+    let wanted = cut_rights(root_arg, rights_arg)?;
     let range = PortRange::cut(first, count)?;
     let range = Arc::try_new(range).map_err(|_| Error::NoMemory)?;
     process()
@@ -680,6 +693,30 @@ fn port_write(width_arg: u64, handle_arg: u64, offset: u64, value: u64) -> Resul
     range
         .write(offset, resource::width(width_arg)?, value)
         .map(|()| 0)
+}
+
+/// Cuts an interrupt object for ISA IRQ `irq` from the root resource
+/// `root_arg` names, with the rights in `rights_arg`, as the
+/// interrupt-create syscall does, and returns a handle to it.
+fn interrupt_create(root_arg: u64, irq: u64, rights_arg: u64) -> Result<u64, Error> {
+    let wanted = cut_rights(root_arg, rights_arg)?;
+    let interrupt = Interrupt::cut(irq)?;
+    let interrupt = Arc::try_new(interrupt).map_err(|_| Error::NoMemory)?;
+    process()
+        .insert(Object::Interrupt(interrupt), wanted)
+        .map(u64::from)
+}
+
+/// The interrupt object `handle_arg` names, if its handle has `rights`.
+fn interrupt(handle_arg: u64, rights: Rights) -> Result<Arc<Interrupt>, Error> {
+    let (object, held) = process().get(handle(handle_arg)?)?;
+    let Object::Interrupt(interrupt) = object else {
+        return Err(Error::WrongType);
+    };
+    if !held.contains(rights) {
+        return Err(Error::AccessDenied);
+    }
+    Ok(interrupt)
 }
 
 /// Makes a channel, as the channel-create syscall does, and returns its

@@ -3,7 +3,7 @@
 use thisos_hal::{Platform, Trap, TrapFrame as _};
 
 use crate::cpu::{self, State};
-use crate::{Arch, paging, panic, status, thread, timer, user};
+use crate::{Arch, interrupt, paging, panic, status, thread, timer, user};
 
 /// Moves the stacks the CPU switches to for some traps, x86_64's for
 /// double faults, NMIs and machine checks and aarch64's for a stack
@@ -25,9 +25,9 @@ pub fn init() {
 /// A trap user code raised goes to `user::trap`. Otherwise a breakpoint and
 /// a spurious interrupt return, a timer interrupt counts a tick on the boot
 /// CPU and switches to the next ready thread, unless a test's probe runs
-/// there, a wake interrupt switches to one if the CPU was idle, and a stop
-/// interrupt from a panic halts the CPU; any other trap is a kernel bug,
-/// and panics.
+/// there, a wake interrupt switches to one if the CPU was idle, a device
+/// line's interrupt goes to its interrupt object, and a stop interrupt
+/// from a panic halts the CPU; any other trap is a kernel bug, and panics.
 pub fn trap(trap: Trap, frame: &mut <Arch as Platform>::TrapFrame) {
     // Restored on the way out, so a tick shows what it interrupted. A
     // thread a tick switches away from restores its own when it resumes.
@@ -68,6 +68,7 @@ fn handle(trap: Trap, frame: &mut <Arch as Platform>::TrapFrame, interrupted: St
             thread::tick();
         }
         Trap::Wake => thread::wake(),
+        Trap::Irq { gsi } => interrupt::trap(gsi),
         _ => panic::trap(trap, frame),
     }
 }

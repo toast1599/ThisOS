@@ -16,6 +16,7 @@ use thisos_locks::Rank;
 
 use crate::Lock;
 use crate::channel::Endpoint;
+use crate::interrupt::Interrupt;
 use crate::memory::MemoryObject;
 use crate::paging::Space;
 use crate::resource::PortRange;
@@ -36,6 +37,7 @@ pub enum Object {
     /// The root resource, which has no state.
     Resource,
     Ports(Arc<PortRange>),
+    Interrupt(Arc<Interrupt>),
 }
 
 fn signals(life: &Life) -> Signals {

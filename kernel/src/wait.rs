@@ -3,13 +3,14 @@
 //! signal unparks it, and it takes its id off every list before it looks
 //! again. Since an unpark that comes before the park makes the park return
 //! at once, a signal that arrives between the check and the park isn't
-//! lost. Channel endpoints and processes have signals.
+//! lost. Channel endpoints, processes and interrupt objects have signals.
 
 use alloc::sync::Arc;
 
 use thisos_abi::{Error, Signals};
 
 use crate::channel::Endpoint;
+use crate::interrupt::Interrupt;
 use crate::process::{Object, Process};
 use crate::user::Big;
 use crate::{thread, timer};
@@ -18,6 +19,7 @@ use crate::{thread, timer};
 pub enum Waitable {
     Channel(Arc<Endpoint>),
     Process(Arc<Process>),
+    Interrupt(Arc<Interrupt>),
 }
 
 impl Waitable {
@@ -26,6 +28,7 @@ impl Waitable {
         match object {
             Object::Channel(endpoint) => Some(Waitable::Channel(endpoint)),
             Object::Process(process) => Some(Waitable::Process(process)),
+            Object::Interrupt(interrupt) => Some(Waitable::Interrupt(interrupt)),
             Object::Memory(_) | Object::Resource | Object::Ports(_) => None,
         }
     }
@@ -35,6 +38,7 @@ impl Waitable {
         match self {
             Waitable::Channel(_) => Signals::ENDPOINT,
             Waitable::Process(_) => Signals::PROCESS,
+            Waitable::Interrupt(_) => Signals::INTERRUPT,
         }
     }
 
@@ -42,6 +46,7 @@ impl Waitable {
         match self {
             Waitable::Channel(endpoint) => endpoint.add_waiter(id),
             Waitable::Process(process) => process.add_waiter(id),
+            Waitable::Interrupt(interrupt) => interrupt.add_waiter(id),
         }
     }
 
@@ -49,6 +54,7 @@ impl Waitable {
         match self {
             Waitable::Channel(endpoint) => endpoint.remove_waiter(id),
             Waitable::Process(process) => process.remove_waiter(id),
+            Waitable::Interrupt(interrupt) => interrupt.remove_waiter(id),
         }
     }
 }

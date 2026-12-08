@@ -310,6 +310,10 @@ impl Platform for Aarch64 {
         None
     }
 
+    fn withheld_irqs() -> &'static [u8] {
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    }
+
     fn open_irq(gsi: u32) -> bool {
         panic!("open_irq({gsi}) isn't ported to aarch64");
     }

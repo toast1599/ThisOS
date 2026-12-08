@@ -248,6 +248,11 @@ impl Platform for X86_64 {
         ioapic::isa_gsi(irq)
     }
 
+    // The PIT's, COM1's and the RTC's, whose ports are withheld too.
+    fn withheld_irqs() -> &'static [u8] {
+        &[0, 4, 8]
+    }
+
     fn open_irq(gsi: u32) -> bool {
         ioapic::open(gsi)
     }
