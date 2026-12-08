@@ -232,9 +232,34 @@ pub fn git() -> Command {
     git_in(root())
 }
 
+/// What `git rev-parse --local-env-vars` prints: the variables that pick a
+/// repository or its config. `git rebase --exec` in a linked worktree sets
+/// `GIT_DIR`, so without this a test's scratch repository would be the real
+/// one, and its `git init` would make that bare.
+const LOCAL_ENV_VARS: [&str; 15] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
 fn git_in(repo: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo);
+    for var in LOCAL_ENV_VARS {
+        cmd.env_remove(var);
+    }
     cmd
 }
 
@@ -435,6 +460,16 @@ mod tests {
     fn commit_in(repo: &Path, subject: &str) -> String {
         run(repo, &["commit", "-q", "--allow-empty", "-m", subject]);
         run(repo, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn git_is_cut_off_from_every_variable_git_names_local() {
+        let listed = run(root(), &["rev-parse", "--local-env-vars"]);
+        let mut listed: Vec<&str> = listed.lines().collect();
+        let mut removed = LOCAL_ENV_VARS.to_vec();
+        listed.sort_unstable();
+        removed.sort_unstable();
+        assert_eq!(removed, listed);
     }
 
     #[test]
