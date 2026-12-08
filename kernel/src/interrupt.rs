@@ -93,9 +93,15 @@ impl Interrupt {
 
     /// Clears [`Signals::TRIGGERED`], unless the line signalled again
     /// while it was set, and unmasks the line, as the interrupt-ack
-    /// syscall does.
+    /// syscall does. Without the signal it does nothing.
     pub fn ack(&self) {
         self.with(|line| {
+            if !line.triggered {
+                // The trap entry masks a level line before the trap takes
+                // this lock, so unmasking here could reopen a line that is
+                // still asserted.
+                return;
+            }
             if line.again {
                 line.again = false;
             } else {
