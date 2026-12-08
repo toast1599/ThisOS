@@ -69,6 +69,16 @@ const BUILD: &str = match option_env!("THISOS_BUILD") {
     None => "unknown build",
 };
 
+/// The build ID, as the first log record and the screen's first row show
+/// it: the name, the version and [`BUILD`].
+struct BuildId;
+
+impl core::fmt::Display for BuildId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "ThisOS {} {BUILD}", env!("CARGO_PKG_VERSION"))
+    }
+}
+
 /// Starts logging to the devices in `boot`, and logs the build ID first.
 /// Ends by starting the timer, with interrupts on, then the logger's
 /// drainer, then the other CPUs, which park. Every entry point calls this
@@ -76,7 +86,7 @@ const BUILD: &str = match option_env!("THISOS_BUILD") {
 fn init(boot: BootInfo<Arch>) {
     let has_framebuffer = boot.framebuffer.is_some();
     logger::init(boot.serial, boot.framebuffer);
-    log::info!("ThisOS {} {BUILD}", env!("CARGO_PKG_VERSION"));
+    log::info!("{BuildId}");
     if !has_framebuffer {
         log::warn!("no framebuffer in a format the console draws; logging to serial only");
     } else if boot.framebuffer_write_combining {

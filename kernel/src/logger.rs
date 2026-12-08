@@ -116,7 +116,12 @@ fn report_sinks<R>(f: impl FnOnce(&mut Sinks) -> R) -> Option<R> {
         if !PANIC_SINKS_READY.swap(true, Ordering::Relaxed) {
             sinks.serial = Arch::panic_serial();
             if let Some(framebuffer) = Arch::panic_framebuffer() {
-                sinks.console.attach(framebuffer);
+                // The report's rows start below the build line, as the
+                // log's do; the status cells' rows go to the report.
+                sinks.console.attach_below(framebuffer, 1);
+                if let Some(fb) = sinks.console.framebuffer() {
+                    status::draw_build(fb, &crate::BuildId);
+                }
             }
         }
         Some(f(&mut sinks))
@@ -130,6 +135,9 @@ pub fn init(serial: Option<Serial>, framebuffer: Option<Framebuffer<Pixels>>) {
         sinks.serial = serial;
         if let Some(framebuffer) = framebuffer {
             sinks.console.attach_below(framebuffer, top);
+        }
+        if let Some(fb) = sinks.console.framebuffer().filter(|_| top > 0) {
+            status::draw_build(fb, &crate::BuildId);
         }
     });
     READY.store(true, Ordering::Release);

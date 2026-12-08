@@ -1,5 +1,7 @@
-//! The CPUs' status cells: fixed-width cells packed in rows at the top of
-//! the screen, one per CPU, with the log scrolling below them. A CPU draws
+//! The build line and the CPUs' status cells at the top of the screen: the
+//! build ID in blue on the first row, so that it shows in every photo of
+//! a run, then fixed-width cells packed in rows, one per CPU, with the log
+//! scrolling below them. A CPU draws
 //! its own cell, taking no lock, on every tick and when a lock spin passes
 //! 10 ms, so a CPU that hangs leaves its cell showing where. A cell reads
 //! `0     1234 t42 kern FRAMES`: the CPU, how many ticks it has drawn (the
@@ -7,7 +9,7 @@
 //! code or idles, and the innermost lock it holds, or in yellow `!NAME`
 //! for the one it spins on.
 
-use core::fmt::Write as _;
+use core::fmt::{self, Write as _};
 use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use thisos_console::Color;
@@ -25,7 +27,7 @@ pub const CELL: usize = 32;
 
 static SCREEN: spin::Once<Framebuffer<Pixels>> = spin::Once::new();
 
-/// The rows of the console's grid the cells take.
+/// The rows of the console's grid the cells take, below the build line.
 static ROWS: AtomicUsize = AtomicUsize::new(0);
 
 /// The ticks each CPU has drawn its cell on.
@@ -40,16 +42,27 @@ static SHOWN: [[AtomicU8; CELL]; MAX_CPUS] =
 const YELLOW: u8 = 0x80;
 
 /// Keeps `fb` for the cells, and returns how many rows of the console's
-/// grid they take at the top: enough for every CPU the firmware lists,
-/// before they start. Only `logger::init` calls this, once, before the
-/// console clears the screen.
+/// grid the build line and the cells take at the top: enough cells for
+/// every CPU the firmware lists, before they start. Only `logger::init`
+/// calls this, once, before the console clears the screen.
 pub fn init(fb: Framebuffer<Pixels>) -> usize {
     let (cols, _) = thisos_console::grid(&fb);
     let rows = Arch::cpus_listed().min(MAX_CPUS).div_ceil(per_row(cols));
     ROWS.store(rows, Ordering::Relaxed);
     SCREEN.call_once(|| fb);
     thisos_locks::on_long_spin(redraw);
-    rows
+    rows + 1
+}
+
+/// Draws `build` on `fb`'s first row, cut short at the screen's edge. The
+/// logger calls this after each console it attaches clears the screen.
+pub fn draw_build(fb: &Framebuffer<Pixels>, build: &dyn fmt::Display) {
+    // As wide as the console's widest grid.
+    let mut line = Line::<256>::new();
+    let _ = write!(line, "{build}");
+    for (col, c) in line.as_str().chars().enumerate() {
+        thisos_console::draw_char(fb, col, 0, c, Color::Blue);
+    }
 }
 
 /// How many cells a row of `cols` holds: one, cut short, on a screen too
@@ -103,6 +116,8 @@ fn draw(cpu: usize, (line, spinning): &(Line<CELL>, bool)) {
     if row >= ROWS.load(Ordering::Relaxed) {
         return;
     }
+    // Below the build line.
+    let row = row + 1;
     let (color, mark) = if *spinning {
         (Color::Yellow, YELLOW)
     } else {

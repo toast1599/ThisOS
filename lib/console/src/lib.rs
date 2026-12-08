@@ -141,6 +141,12 @@ impl<M: Pixels> Console<M> {
         self.attach_below(fb, 0);
     }
 
+    /// The framebuffer the console draws to, which others draw the rows
+    /// above it to, or `None` without one.
+    pub fn framebuffer(&self) -> Option<&Framebuffer<M>> {
+        self.screen.as_ref().map(|screen| &screen.fb)
+    }
+
     /// As [`Console::attach`], but the console draws only below the first
     /// `top` rows of the [`grid`], which it leaves to others after the
     /// clear.
