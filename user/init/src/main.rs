@@ -12,8 +12,6 @@
 
 extern crate alloc;
 
-mod loader;
-
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -225,7 +223,7 @@ fn start(
     handle: Handle<Channel>,
     cpu: Option<usize>,
 ) -> Handle<Process> {
-    match loader::start(ramdisk, name, handle, cpu) {
+    match thisos_loader::start(ramdisk, name, handle, cpu) {
         Ok(process) => process,
         Err(e) => panic!("starting {name} failed: {e}"),
     }

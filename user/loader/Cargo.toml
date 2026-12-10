@@ -1,0 +1,21 @@
+[package]
+name = "thisos-loader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# It makes syscalls, which only run under ThisOS, so it has no host tests.
+[lib]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+thisos-elf.workspace = true
+thisos-rt.workspace = true
+thisos-ustar.workspace = true
+
+[lints]
+workspace = true

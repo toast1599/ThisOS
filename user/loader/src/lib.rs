@@ -3,6 +3,11 @@
 //! the stack are a memory object, written through the memory-write syscall
 //! before they are mapped, so no object is ever writable and executable.
 
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -29,9 +34,9 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Ramdisk(e) => write!(f, "the ramdisk isn't an archive init reads: {e:?}"),
+            Error::Ramdisk(e) => write!(f, "the ramdisk isn't an archive the loader reads: {e:?}"),
             Error::Missing => write!(f, "the ramdisk has no such file"),
-            Error::Elf(e) => write!(f, "not an executable init loads: {e:?}"),
+            Error::Elf(e) => write!(f, "not an executable the loader loads: {e:?}"),
             Error::Syscall(e) => write!(f, "a syscall failed: {e:?}"),
         }
     }
