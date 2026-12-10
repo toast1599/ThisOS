@@ -7,11 +7,11 @@
 
 use core::hint::black_box;
 
-use thisos_rt::{Channel, Handle};
+use thisos_rt::Start;
 
 thisos_rt::entry!(main);
 
-fn main(_creator: Handle<Channel>) -> u64 {
+fn main(_: Start) -> u64 {
     deeper(0)
 }
 

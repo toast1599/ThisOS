@@ -1,7 +1,8 @@
 //! The first loader (ADR 0004): starts programs from the ramdisk, a ustar
-//! archive in a memory object, in processes of their own. Each segment and
-//! the stack are a memory object, written through the memory-write syscall
-//! before they are mapped, so no object is ever writable and executable.
+//! archive in a memory object, in processes of their own, each with a start
+//! message (ADR 0015). Each segment and the stack are a memory object,
+//! written through the memory-write syscall before they are mapped, so no
+//! object is ever writable and executable.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -13,7 +14,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use thisos_elf::Elf;
-use thisos_rt::{Handle, Memory, Process, Rights, USER_SPACE_END};
+use thisos_rt::{Channel, EncodeError, Handle, Memory, Process, Rights, USER_SPACE_END, Unknown};
 use thisos_ustar::{BLOCK, Header};
 
 /// The size of a program's stack, which ends where user space does.
@@ -27,6 +28,11 @@ pub enum Error {
     Missing,
     /// The file isn't an executable the loader loads.
     Elf(thisos_elf::Error),
+    /// An argument holds a NUL, which ends each argument in the start
+    /// message.
+    Nul,
+    /// There are no arguments, so no program name.
+    NoName,
     /// A syscall failed.
     Syscall(thisos_rt::Error),
 }
@@ -37,6 +43,8 @@ impl fmt::Display for Error {
             Error::Ramdisk(e) => write!(f, "the ramdisk isn't an archive the loader reads: {e:?}"),
             Error::Missing => write!(f, "the ramdisk has no such file"),
             Error::Elf(e) => write!(f, "not an executable the loader loads: {e:?}"),
+            Error::Nul => write!(f, "an argument holds a NUL"),
+            Error::NoName => write!(f, "the arguments have no program name"),
             Error::Syscall(e) => write!(f, "a syscall failed: {e:?}"),
         }
     }
@@ -61,11 +69,24 @@ impl Loaded {
     }
 
     /// Starts the program on `cpu`, as `Handle::<Process>::start` places
-    /// it, with `handle` as its one handle, and returns the process. The
-    /// handle is gone either way.
-    pub fn start<T>(self, handle: Handle<T>, cpu: Option<usize>) -> Result<Handle<Process>, Error> {
+    /// it, with a start message (ADR 0015) of `args`, the first the
+    /// program's name, and `handles`, and returns the process. The handles
+    /// are gone either way.
+    pub fn start(
+        self,
+        args: &[&str],
+        handles: Vec<Handle<Unknown>>,
+        cpu: Option<usize>,
+    ) -> Result<Handle<Process>, Error> {
+        let bytes = thisos_rt::encode_args(args).map_err(|e| match e {
+            EncodeError::Empty => Error::NoName,
+            EncodeError::Nul => Error::Nul,
+        })?;
+        let (ours, theirs) = Handle::<Channel>::create()?;
+        ours.send(&bytes, handles).map_err(|(e, _)| e)?;
+        drop(ours);
         self.process
-            .start(self.entry, USER_SPACE_END, handle, cpu)
+            .start(self.entry, USER_SPACE_END, theirs, cpu)
             .map_err(|(e, _)| e)?;
         Ok(self.process)
     }

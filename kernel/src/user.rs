@@ -133,31 +133,36 @@ pub fn start_init() {
     let Some((archive, object)) = ramdisk() else {
         return;
     };
-    if let Err(e) = start_with_ramdisk(ramdisk_file(archive, "init"), object) {
+    if let Err(e) = start_with_ramdisk("init", ramdisk_file(archive, "init"), object) {
         panic!("starting init failed: {e}");
     }
 }
 
-/// Starts the executable in `file` as a user-space loader starts one: its
-/// one handle is the receiving end of a channel whose other end is closed,
-/// where one message waits: its bytes are the number of CPUs running, a
-/// little-endian `u64`, and it carries a handle to the process itself with
-/// [`PROCESS_RIGHTS`], one to `ramdisk` with [`RAMDISK_RIGHTS`] and one to
-/// the root resource with [`ROOT_RIGHTS`]. The message is queued before
-/// the thread starts, so the program's first receive needn't wait, even
-/// when its thread runs on another CPU at once.
-fn start_with_ramdisk(file: &[u8], ramdisk: Arc<MemoryObject>) -> Result<Arc<Process>, LoadError> {
+/// Starts the executable in `file` as a user-space loader starts one, with
+/// a start message (ADR 0015) whose arguments are `name` and the number of
+/// CPUs running, in decimal, and whose handles are the process itself with
+/// [`PROCESS_RIGHTS`], `ramdisk` with [`RAMDISK_RIGHTS`] and the root
+/// resource with [`ROOT_RIGHTS`]. The message is queued before the thread
+/// starts, since the program's runtime receives it without waiting.
+fn start_with_ramdisk(
+    name: &str,
+    file: &[u8],
+    ramdisk: Arc<MemoryObject>,
+) -> Result<Arc<Process>, LoadError> {
     let (ours, theirs) = channel::create().map_err(LoadError::Start)?;
     let mut bytes = Vec::new();
     let mut handles = Vec::new();
+    // A usize has at most 20 decimal digits.
     bytes
-        .try_reserve_exact(8)
+        .try_reserve_exact(name.len() + 22)
         .map_err(|_| LoadError::NoMemory)?;
     handles
         .try_reserve_exact(3)
         .map_err(|_| LoadError::NoMemory)?;
-    let cpus = u64::try_from(cpu::count()).unwrap_or(u64::MAX);
-    bytes.extend_from_slice(&cpus.to_le_bytes());
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.push(0);
+    push_decimal(&mut bytes, cpu::count());
+    bytes.push(0);
     let program = load(file)?;
     let process = Process::new(program.space).map_err(LoadError::Start)?;
     handles.push((Object::Process(Arc::clone(&process)), PROCESS_RIGHTS));
@@ -167,6 +172,19 @@ fn start_with_ramdisk(file: &[u8], ramdisk: Arc<MemoryObject>) -> Result<Arc<Pro
         .map_err(LoadError::Start)?;
     start_thread(&process, program.entry, program.stack_top, theirs)?;
     Ok(process)
+}
+
+/// Appends `n` to `bytes` in decimal ASCII.
+fn push_decimal(bytes: &mut Vec<u8>, mut n: usize) {
+    let start = bytes.len();
+    loop {
+        bytes.push(b"0123456789"[n % 10]);
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    bytes[start..].reverse();
 }
 
 /// Why a program didn't load or start.
@@ -1104,7 +1122,11 @@ mod tests {
     /// Runs the program `name` from the ramdisk as the kernel runs init,
     /// and returns how it ended; see [`finish`].
     fn run_program(name: &str) -> End {
-        run_program_by(name, start_with_ramdisk, || {})
+        run_program_by(
+            name,
+            |file, ramdisk| start_with_ramdisk(name, file, ramdisk),
+            || {},
+        )
     }
 
     /// Runs the program `name` from the ramdisk with its one handle
@@ -1112,6 +1134,20 @@ mod tests {
     /// [`finish`].
     fn run_program_alone(name: &str, endpoint: Endpoint) -> End {
         run_program_by(name, |file, _| start_program(file, endpoint), || {})
+    }
+
+    /// The endpoint a program starts with, where a start message with
+    /// `bytes` and `handles` is queued and whose peer is closed.
+    fn start_message(bytes: &[u8], handles: Vec<(Object, Rights)>) -> Endpoint {
+        let (creator, program) = channel::pair();
+        let sent = creator.send(|| {
+            Ok(Message {
+                bytes: bytes.to_vec(),
+                handles,
+            })
+        });
+        assert!(sent.is_ok(), "sending the start message failed");
+        program
     }
 
     /// Starts the program `name` from the ramdisk by `start`, given its
@@ -1274,48 +1310,63 @@ mod tests {
         assert_eq!(run_program("checks"), End::Exited(0));
     }
 
-    // A creator that closes without sending, or a pong that closes without
-    // answering, sends nothing more, so a wait for READABLE alone would
-    // never return.
     #[test_case]
-    fn hello_ends_when_its_creator_closes_without_a_line() {
+    fn a_program_without_a_start_message_panics_before_main() {
         let (creator, hello) = channel::pair();
         drop(creator);
         take_written();
         assert_panicked(
             run_program_alone("hello", hello),
-            "receiving the line failed: PeerClosed",
+            "receiving the start message failed: PeerClosed",
         );
     }
 
     #[test_case]
-    fn ping_ends_when_its_creator_closes_without_pong() {
-        let (creator, ping) = channel::pair();
-        drop(creator);
-        take_written();
-        assert_panicked(
-            run_program_alone("ping", ping),
-            "receiving the endpoint to pong failed: PeerClosed",
-        );
+    fn a_malformed_start_message_panics_before_main() {
+        let cases: [(&[u8], &str); 3] = [
+            (b"", "the start message has no arguments"),
+            (
+                b"hello\0\xff\0",
+                "the start message's arguments aren't UTF-8",
+            ),
+            (
+                b"hello\0CPU 7",
+                "the start message's arguments don't end in a NUL",
+            ),
+        ];
+        for (bytes, message) in cases {
+            take_written();
+            assert_panicked(
+                run_program_alone("hello", start_message(bytes, Vec::new())),
+                message,
+            );
+        }
     }
 
+    #[test_case]
+    fn hello_prints_its_argument_and_exits_with_its_length() {
+        take_written();
+        let end = run_program_alone("hello", start_message(b"hello\0CPU 7\0", Vec::new()));
+        assert_eq!(end, End::Exited(5));
+        assert_eq!(take_written(), "hello, CPU 7");
+    }
+
+    // A pong that closes without answering sends nothing more, so a wait
+    // for READABLE alone would never return.
     #[test_case]
     fn ping_ends_when_pong_closes_without_answering() {
         let (creator, to_creator) = channel::pair();
         let (pong, to_pong) = channel::pair();
-        let handles = vec![(Object::Channel(Arc::new(to_pong)), ENDPOINT_RIGHTS)];
-        // The byte asks for every case, the null syscall's first.
-        let sent = creator.send(|| {
-            Ok(Message {
-                bytes: vec![0],
-                handles,
-            })
-        });
-        assert!(sent.is_ok(), "sending ping its endpoint to pong failed");
+        let handles = vec![
+            (Object::Channel(Arc::new(to_pong)), ENDPOINT_RIGHTS),
+            (Object::Channel(Arc::new(to_creator)), ENDPOINT_RIGHTS),
+        ];
+        // No second argument asks for every case, the null syscall's first.
+        let start = start_message(b"ping\0", handles);
         take_written();
         let end = run_program_by(
             "ping",
-            |file, _| start_program(file, to_creator),
+            |file, _| start_program(file, start),
             || {
                 let items = [(Waitable::Channel(Arc::new(pong)), Signals::READABLE)];
                 // Once ping has sent, it waits for the answer, and pong

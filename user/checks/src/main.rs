@@ -14,7 +14,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use thisos_rt::{
-    Channel, Error, Handle, Memory, Process, ReceiveError, Resource, Rights, Signals,
+    Channel, Error, Handle, Memory, Process, ReceiveError, Resource, Rights, Signals, Start,
     USER_SPACE_END,
 };
 
@@ -42,12 +42,9 @@ const INVALID: &[u8] = &[0x00, 0x00, 0x00, 0x00];
 /// table, at generation 1.
 const FIRST_HANDLE: u64 = 1 << 16;
 
-fn main(kernel: Handle<Channel>) -> u64 {
-    let mut bytes = Vec::new();
-    let handles = ok(kernel.receive(&mut bytes));
-    drop(kernel);
+fn main(Start { handles, .. }: Start) -> u64 {
     let Ok([_process, ramdisk, root]) = <[_; 3]>::try_from(handles) else {
-        panic!("the kernel sent a message without three handles");
+        panic!("the kernel started checks without three handles");
     };
     memory_copies();
     the_ramdisk_is_read_only(&ramdisk.cast());

@@ -1,4 +1,4 @@
-//! The first process. It starts a `hello` on each CPU, sends each the line
+//! The first process. It starts a `hello` on each CPU with the argument
 //! `CPU n` and waits for them to exit, and starts `fault` and waits for the
 //! kernel to kill it. Then it starts `ping` and `pong` with the ends of one
 //! channel, both on one CPU, where `ping` times every round trip; then a
@@ -17,34 +17,27 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use thisos_rt::{Channel, Error, Handle, Memory, Process, Signals, println};
+use thisos_rt::{Channel, Error, Handle, Memory, Process, Signals, Start, Unknown, println};
 
 thisos_rt::entry!(main);
 
-fn main(kernel: Handle<Channel>) -> u64 {
-    // The kernel sends one message, already queued: the number of CPUs
-    // running, a handle to init's own process, which it has no use for,
-    // and one to the ramdisk.
-    let mut bytes = Vec::new();
-    let handles = match kernel.receive(&mut bytes) {
-        Ok(handles) => handles,
-        Err(e) => panic!("receiving the kernel's handles failed: {e:?}"),
+fn main(Start { args, handles }: Start) -> u64 {
+    // The kernel's arguments are init's name and the number of CPUs
+    // running, and its handles are init's own process, which it has no use
+    // for, the ramdisk and the root resource.
+    let [_, cpus] = &args[..] else {
+        panic!("the kernel started init with arguments {args:?}");
     };
-    drop(kernel);
-    let Ok(cpus) = <[u8; 8]>::try_from(&bytes[..]) else {
-        panic!("the kernel's message has {} bytes, not 8", bytes.len());
-    };
-    let Ok(cpus) = usize::try_from(u64::from_le_bytes(cpus)) else {
-        panic!("the kernel's CPU count doesn't fit a usize");
+    let Ok(cpus) = cpus.parse::<usize>() else {
+        panic!("the kernel's CPU count {cpus:?} isn't a number");
     };
     let Ok([_process, ramdisk, _root]) = <[_; 3]>::try_from(handles) else {
-        panic!("the kernel sent init a message without three handles");
+        panic!("the kernel started init without three handles");
     };
     let ramdisk: Handle<Memory> = ramdisk.cast();
 
     let hellos: Vec<_> = (0..cpus).map(|cpu| greet(&ramdisk, cpu)).collect();
-    let (_to_fault, fault_end) = channel();
-    let fault = start(&ramdisk, "fault", fault_end, None);
+    let fault = start(&ramdisk, &["fault"], Vec::new(), None);
 
     let hellos = hellos_ended(hellos);
     let fault = match end(&fault) {
@@ -69,16 +62,11 @@ fn main(kernel: Handle<Channel>) -> u64 {
     0
 }
 
-/// Starts a `hello` on `cpu` and sends it the line `CPU n`, and returns
-/// the CPU, the line's length, and the process.
+/// Starts a `hello` on `cpu` with the argument `CPU n`, and returns the
+/// CPU, the argument's length, and the process.
 fn greet(ramdisk: &Handle<Memory>, cpu: usize) -> (usize, usize, Handle<Process>) {
-    let (to_hello, hello_end) = channel();
-    let hello = start(ramdisk, "hello", hello_end, Some(cpu));
     let line = format!("CPU {cpu}");
-    // hello receives the queued line after this end has closed.
-    if let Err((e, _)) = to_hello.send(line.as_bytes(), Vec::new()) {
-        panic!("sending hello on CPU {cpu} its line failed: {e:?}");
-    }
+    let hello = start(ramdisk, &["hello", &line], Vec::new(), Some(cpu));
     (cpu, line.len(), hello)
 }
 
@@ -116,12 +104,19 @@ fn talk(
     let every_case = ping_cpu == pong_cpu;
     let (ping_end, pong_end) = channel();
     let (to_ping, init_end) = channel();
-    let ping = start(ramdisk, "ping", init_end, Some(ping_cpu));
-    let mode = [u8::from(!every_case)];
-    if let Err((e, _)) = to_ping.send(&mode, vec![ping_end.into_unknown()]) {
-        panic!("sending ping its endpoint failed: {e:?}");
-    }
-    let pong = start(ramdisk, "pong", pong_end, Some(pong_cpu));
+    let args: &[&str] = if every_case {
+        &["ping"]
+    } else {
+        &["ping", "16"]
+    };
+    let handles = vec![ping_end.into_unknown(), init_end.into_unknown()];
+    let ping = start(ramdisk, args, handles, Some(ping_cpu));
+    let pong = start(
+        ramdisk,
+        &["pong"],
+        vec![pong_end.into_unknown()],
+        Some(pong_cpu),
+    );
     round_trips(&to_ping, every_case, pong_cpu, lines);
     match (end(&ping), end(&pong)) {
         (Ok(ping), Ok(pong)) => (ping, pong),
@@ -217,13 +212,18 @@ fn channel() -> (Handle<Channel>, Handle<Channel>) {
     }
 }
 
+/// Starts the program `args[0]` from `ramdisk` on `cpu`, with `args` and
+/// `handles`, and returns its process.
 fn start(
     ramdisk: &Handle<Memory>,
-    name: &str,
-    handle: Handle<Channel>,
+    args: &[&str],
+    handles: Vec<Handle<Unknown>>,
     cpu: Option<usize>,
 ) -> Handle<Process> {
-    match thisos_loader::load(ramdisk, name).and_then(|loaded| loaded.start(handle, cpu)) {
+    let [name, ..] = args else {
+        unreachable!("every program init starts has a name");
+    };
+    match thisos_loader::load(ramdisk, name).and_then(|loaded| loaded.start(args, handles, cpu)) {
         Ok(process) => process,
         Err(e) => panic!("starting {name} failed: {e}"),
     }

@@ -15,6 +15,7 @@ mod heap;
 #[cfg_attr(target_arch = "aarch64", path = "arch/aarch64.rs")]
 mod arch;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::{self, Write as _};
 use core::marker::PhantomData;
@@ -29,10 +30,9 @@ pub use thisos_abi::{Error, Rights, Signals};
 pub use thisos_abi::{MAX_MESSAGE_BYTES, MAX_MESSAGE_HANDLES, MAX_WAIT_ITEMS, USER_SPACE_END};
 use thisos_abi::{MAX_WRITE, Syscall};
 
-/// Makes `main`, a `fn(Handle<Channel>) -> u64`, the program's main
-/// function. It gets the handle its creator started it with, by convention
-/// a channel endpoint over which the creator sends the rest, and the
-/// process ends through [`exit`] with the status it returns.
+/// Makes `main`, a `fn(Start) -> u64`, the program's main function. It
+/// gets what its creator's start message holds, and the process ends
+/// through [`exit`] with the status it returns.
 #[macro_export]
 macro_rules! entry {
     ($main:path) => {
@@ -41,8 +41,8 @@ macro_rules! entry {
         const _: () = {
             #[unsafe(export_name = "__thisos_main")]
             fn __thisos_main(arg: u64) -> u64 {
-                let main: fn($crate::Handle<$crate::Channel>) -> u64 = $main;
-                main($crate::Handle::__from_start(arg))
+                let main: fn($crate::Start) -> u64 = $main;
+                main($crate::Start::__receive(arg))
             }
         };
     };
@@ -194,16 +194,88 @@ impl<T> Handle<T> {
     }
 }
 
-impl Handle<Channel> {
-    /// The handle the program's creator started it with, in `arg`. Only
-    /// [`entry!`] calls this.
+/// What a program starts with, from its creator's start message (ADR
+/// 0015).
+#[derive(Debug)]
+pub struct Start {
+    /// The arguments, the first the program's name.
+    pub args: Vec<String>,
+    /// The handles, in an order each program documents.
+    pub handles: Vec<Handle<Unknown>>,
+}
+
+impl Start {
+    /// Receives the start message on the endpoint the program started
+    /// with, in `arg`, and closes the endpoint. Panics if no message is
+    /// queued or its bytes aren't arguments. Only [`entry!`] calls this.
     #[doc(hidden)]
-    pub fn __from_start(arg: u64) -> Handle<Channel> {
+    pub fn __receive(arg: u64) -> Start {
         let Ok(value) = u32::try_from(arg) else {
             panic!("the program started with {arg:#x}, which isn't a handle");
         };
-        Handle::new(value)
+        let endpoint: Handle<Channel> = Handle::new(value);
+        let mut bytes = Vec::new();
+        let handles = match endpoint.receive(&mut bytes) {
+            Ok(handles) => handles,
+            Err(e) => panic!("receiving the start message failed: {e:?}"),
+        };
+        match args(&bytes) {
+            Ok(args) => Start { args, handles },
+            Err(ArgsError::Empty) => panic!("the start message has no arguments"),
+            Err(ArgsError::NotUtf8) => panic!("the start message's arguments aren't UTF-8"),
+            Err(ArgsError::Unterminated) => {
+                panic!("the start message's arguments don't end in a NUL")
+            }
+        }
     }
+}
+
+/// Why [`encode_args`] failed.
+#[derive(Debug, PartialEq)]
+pub enum EncodeError {
+    /// There are no arguments, so no program name.
+    Empty,
+    /// An argument holds a NUL, which ends each argument.
+    Nul,
+}
+
+/// The bytes of a start message's arguments (ADR 0015): each argument
+/// followed by a NUL, the first the program's name.
+pub fn encode_args(args: &[&str]) -> Result<Vec<u8>, EncodeError> {
+    if args.is_empty() {
+        return Err(EncodeError::Empty);
+    }
+    let mut bytes = Vec::new();
+    for arg in args {
+        if arg.contains('\0') {
+            return Err(EncodeError::Nul);
+        }
+        bytes.extend_from_slice(arg.as_bytes());
+        bytes.push(0);
+    }
+    Ok(bytes)
+}
+
+/// Why a start message's bytes aren't arguments.
+#[derive(Debug, PartialEq)]
+enum ArgsError {
+    Empty,
+    NotUtf8,
+    Unterminated,
+}
+
+/// The arguments in `bytes`: UTF-8, each followed by a NUL, at least one.
+fn args(bytes: &[u8]) -> Result<Vec<String>, ArgsError> {
+    // A NUL byte is never part of a longer UTF-8 sequence, so checking the
+    // whole message is checking each argument.
+    let text = core::str::from_utf8(bytes).map_err(|_| ArgsError::NotUtf8)?;
+    if text.is_empty() {
+        return Err(ArgsError::Empty);
+    }
+    if !text.ends_with('\0') {
+        return Err(ArgsError::Unterminated);
+    }
+    Ok(text.split_terminator('\0').map(String::from).collect())
 }
 
 impl Handle<Process> {
@@ -938,6 +1010,52 @@ mod tests {
     use std::vec::Vec;
 
     use super::*;
+
+    #[test]
+    fn each_argument_ends_in_a_nul() {
+        let bytes = encode_args(&["hello", "CPU 1"]);
+        assert_eq!(bytes.as_deref(), Ok(&b"hello\0CPU 1\0"[..]));
+        assert_eq!(
+            args(b"hello\0CPU 1\0"),
+            Ok(Vec::from([String::from("hello"), String::from("CPU 1")]))
+        );
+    }
+
+    #[test]
+    fn empty_arguments_round_trip() {
+        let bytes = encode_args(&["", "a", ""]);
+        assert_eq!(bytes.as_deref(), Ok(&b"\0a\0\0"[..]));
+        assert_eq!(
+            args(b"\0a\0\0"),
+            Ok(Vec::from([String::new(), String::from("a"), String::new()]))
+        );
+    }
+
+    #[test]
+    fn no_arguments_fail() {
+        assert_eq!(encode_args(&[]), Err(EncodeError::Empty));
+        assert_eq!(args(b""), Err(ArgsError::Empty));
+    }
+
+    #[test]
+    fn an_argument_holding_a_nul_fails() {
+        assert_eq!(encode_args(&["hello", "CPU\x001"]), Err(EncodeError::Nul));
+    }
+
+    #[test]
+    fn one_empty_argument_differs_from_none() {
+        assert_eq!(args(b"\0"), Ok(Vec::from([String::new()])));
+    }
+
+    #[test]
+    fn arguments_without_a_final_nul_fail() {
+        assert_eq!(args(b"hello\0CPU 1"), Err(ArgsError::Unterminated));
+    }
+
+    #[test]
+    fn arguments_that_arent_utf8_fail() {
+        assert_eq!(args(b"hello\0\xff\0"), Err(ArgsError::NotUtf8));
+    }
 
     /// The records [`print!`] makes of `args`.
     fn records(args: fmt::Arguments) -> Vec<String> {

@@ -1,13 +1,13 @@
 //! Times round trips to `pong` and sends the results to its creator.
 //!
-//! Its creator sends it one message carrying its endpoint of a channel to
-//! `pong`, and one byte. For 0 it times a near-empty syscall, then round
-//! trips of several sizes, the last carrying a handle; for 1 only a 16-byte
-//! round trip. Then it closes the channel, which ends `pong`. The results go
-//! to the creator as little-endian `u64`s: the cycle counter's frequency in
-//! Hz, or 0 where it isn't known; for 0 the syscall's min, median and max
-//! in cycles; and for each round trip its bytes, its handles, and its min,
-//! median and max.
+//! It starts with its endpoint of a channel to `pong`, then one to its
+//! creator. With no argument it times a near-empty syscall, then round
+//! trips of several sizes, the last carrying a handle; with the argument
+//! `16` only a 16-byte round trip. Then it closes the channel to `pong`,
+//! which ends `pong`. The results go to the creator as little-endian
+//! `u64`s: the cycle counter's frequency in Hz, or 0 where it isn't known;
+//! without an argument the syscall's min, median and max in cycles; and
+//! for each round trip its bytes, its handles, and its min, median and max.
 
 #![no_std]
 #![no_main]
@@ -19,7 +19,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::mem;
 
-use thisos_rt::{Channel, Error, Handle, MAX_MESSAGE_BYTES, Memory, Signals, Unknown, cycles};
+use thisos_rt::{
+    Channel, Error, Handle, MAX_MESSAGE_BYTES, Memory, Signals, Start, Unknown, cycles,
+};
 
 thisos_rt::entry!(main);
 
@@ -32,9 +34,17 @@ const RUNS: usize = 1000;
 /// The round trips timed, as bytes and handles a message carries.
 const TRIPS: [(usize, usize); 5] = [(16, 0), (1 << 10, 0), (4 << 10, 0), (64 << 10, 0), (16, 1)];
 
-#[expect(clippy::needless_pass_by_value, reason = "entry! fixes the signature")]
-fn main(creator: Handle<Channel>) -> u64 {
-    let (pong, every_case) = receive_pong(&creator);
+fn main(Start { args, handles }: Start) -> u64 {
+    let every_case = match &args[..] {
+        [_] => true,
+        [_, trips] if trips == "16" => false,
+        _ => panic!("ping takes no argument or 16, not {args:?}"),
+    };
+    let Ok([pong, creator]) = <[_; 2]>::try_from(handles) else {
+        panic!("ping didn't start with two handles");
+    };
+    let pong: Handle<Channel> = pong.cast();
+    let creator: Handle<Channel> = creator.cast();
     let trips = if every_case { &TRIPS[..] } else { &TRIPS[..1] };
 
     let mut results = Vec::new();
@@ -73,28 +83,6 @@ fn main(creator: Handle<Channel>) -> u64 {
         panic!("sending the results failed: {e:?}");
     }
     0
-}
-
-/// Receives the creator's one message, and returns the endpoint it
-/// carries and whether its byte asks for every case.
-fn receive_pong(creator: &Handle<Channel>) -> (Handle<Channel>, bool) {
-    if let Err(e) = creator.wait(Signals::READABLE | Signals::PEER_CLOSED, None) {
-        panic!("waiting for the endpoint to pong failed: {e:?}");
-    }
-    let mut bytes = Vec::new();
-    let handles = match creator.receive(&mut bytes) {
-        Ok(handles) => handles,
-        Err(e) => panic!("receiving the endpoint to pong failed: {e:?}"),
-    };
-    let Ok([pong]) = <[_; 1]>::try_from(handles) else {
-        panic!("the creator's message didn't carry one handle");
-    };
-    let every_case = match bytes[..] {
-        [0] => true,
-        [1] => false,
-        _ => panic!("the creator's message has bytes {bytes:?}, not 0 or 1"),
-    };
-    (pong.cast(), every_case)
 }
 
 /// Sends `bytes` and `handles` to pong and receives them back into
