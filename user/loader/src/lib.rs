@@ -48,15 +48,32 @@ impl From<thisos_rt::Error> for Error {
     }
 }
 
-/// Starts the program `name` from `ramdisk` in a new process on `cpu`, as
-/// `Handle::<Process>::start` places it, with `handle` as its one handle,
-/// and returns the process. The handle is gone either way.
-pub fn start<T>(
-    ramdisk: &Handle<Memory>,
-    name: &str,
-    handle: Handle<T>,
-    cpu: Option<usize>,
-) -> Result<Handle<Process>, Error> {
+/// A program loaded into a process of its own that hasn't started.
+pub struct Loaded {
+    process: Handle<Process>,
+    entry: u64,
+}
+
+impl Loaded {
+    /// The process, which the caller may duplicate before it starts.
+    pub fn process(&self) -> &Handle<Process> {
+        &self.process
+    }
+
+    /// Starts the program on `cpu`, as `Handle::<Process>::start` places
+    /// it, with `handle` as its one handle, and returns the process. The
+    /// handle is gone either way.
+    pub fn start<T>(self, handle: Handle<T>, cpu: Option<usize>) -> Result<Handle<Process>, Error> {
+        self.process
+            .start(self.entry, USER_SPACE_END, handle, cpu)
+            .map_err(|(e, _)| e)?;
+        Ok(self.process)
+    }
+}
+
+/// Loads the program `name` from `ramdisk` into a new process, with its
+/// stack, without starting it.
+pub fn load(ramdisk: &Handle<Memory>, name: &str) -> Result<Loaded, Error> {
     let file = read(ramdisk, name)?;
     let elf = Elf::new(&file, thisos_rt::ELF_MACHINE).map_err(Error::Elf)?;
     let process = Handle::<Process>::create()?;
@@ -84,10 +101,10 @@ pub fn start<T>(
         stack_start,
         Rights::READ | Rights::WRITE,
     )?;
-    process
-        .start(elf.entry(), USER_SPACE_END, handle, cpu)
-        .map_err(|(e, _)| e)?;
-    Ok(process)
+    Ok(Loaded {
+        process,
+        entry: elf.entry(),
+    })
 }
 
 /// The bytes of the file `name` in the archive in `ramdisk`.

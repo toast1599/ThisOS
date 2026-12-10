@@ -223,7 +223,7 @@ fn start(
     handle: Handle<Channel>,
     cpu: Option<usize>,
 ) -> Handle<Process> {
-    match thisos_loader::start(ramdisk, name, handle, cpu) {
+    match thisos_loader::load(ramdisk, name).and_then(|loaded| loaded.start(handle, cpu)) {
         Ok(process) => process,
         Err(e) => panic!("starting {name} failed: {e}"),
     }
