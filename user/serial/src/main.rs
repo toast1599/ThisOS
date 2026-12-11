@@ -1,14 +1,14 @@
 //! A driver for a 16550 UART. Its handles are the UART's 8 ports, its
 //! interrupt object and a channel to its client, in that order. It runs
-//! the line at 115200 baud, 8N1, with its FIFOs on, sends the client each
-//! batch of bytes the UART receives as a message, and transmits the bytes
-//! of each message the client sends, closing any handles in it. While the
-//! client's queue is full it stops reading, and the UART drops what
-//! overruns its FIFO. It exits with status 0 once the client has closed its
-//! end and every byte the client sent is in the UART, with 1 if there is no
-//! UART at the ports, and with 2 if a transmit interrupt it waits for
-//! doesn't come within [`TRANSMIT_TIMEOUT`], as when the UART's IRQ isn't
-//! the one its interrupt object has.
+//! the line at 115200 baud, 8N1, with its FIFOs on where it has them, sends
+//! the client each batch of bytes the UART receives as a message, and
+//! transmits the bytes of each message the client sends, closing any
+//! handles in it. While the client's queue is full it stops reading, and
+//! the UART drops what overruns its FIFO. It exits with status 0 once the
+//! client has closed its end and every byte the client sent is in the UART,
+//! with 1 if there is no UART at the ports, and with 2 if a transmit
+//! interrupt it waits for doesn't come within [`TRANSMIT_TIMEOUT`], as when
+//! the UART's IRQ isn't the one its interrupt object has.
 
 #![no_std]
 #![no_main]
@@ -58,6 +58,8 @@ const IIR_LINE_STATUS: u8 = 0b0110;
 const IIR_RECEIVED: u8 = 0b0100;
 const IIR_TIMEOUT: u8 = 0b1100;
 const IIR_TRANSMIT: u8 = 0b0010;
+/// Both set once the FIFOs are on, which a UART without them ignores.
+const IIR_FIFOS: u8 = 0b11 << 6;
 
 const FCR_ENABLE: u8 = 1 << 0;
 const FCR_CLEAR_RECEIVE: u8 = 1 << 1;
@@ -79,7 +81,7 @@ const LSR_TRANSMIT_EMPTY: u8 = 1 << 5;
 /// The divisor of the UART's 115200 Hz clock for 115200 baud.
 const DIVISOR: u16 = 1;
 
-/// The bytes the transmit FIFO holds.
+/// The bytes a 16550's transmit FIFO holds.
 const FIFO: usize = 16;
 
 /// How long the driver waits for a transmit interrupt, far longer than the
@@ -93,6 +95,7 @@ fn main(Start { handles, .. }: Start) -> u64 {
     let mut uart = Uart {
         ports: ports.cast(),
         ier: 0,
+        fifo: 1,
     };
     if !uart.present() {
         return 1;
@@ -174,10 +177,12 @@ fn serve(uart: &mut Uart, irq: &Irq, client: &Handle<Channel>) -> u64 {
     0
 }
 
-/// A 16550 at the ports, and the interrupts enabled on it.
+/// A 16550 at the ports, the interrupts enabled on it, and the bytes it
+/// takes on each transmit interrupt.
 struct Uart {
     ports: Handle<Ports>,
     ier: u8,
+    fifo: usize,
 }
 
 impl Uart {
@@ -204,7 +209,8 @@ impl Uart {
     }
 
     /// Sets the line up, clears the FIFOs, and enables the receive
-    /// interrupt.
+    /// interrupt. An 8250, a 16450 or a 16550 whose FIFOs don't work takes
+    /// one byte at a time.
     fn init(&mut self) {
         self.set(&IER, 0);
         let [low, high] = DIVISOR.to_le_bytes();
@@ -216,6 +222,9 @@ impl Uart {
             &FCR,
             FCR_ENABLE | FCR_CLEAR_RECEIVE | FCR_CLEAR_TRANSMIT | FCR_TRIGGER_8,
         );
+        if self.get(&IIR) & IIR_FIFOS == IIR_FIFOS {
+            self.fifo = FIFO;
+        }
         self.set(&MCR, MCR_DTR | MCR_RTS | MCR_OUT2);
         // Clears any line or modem status interrupt the firmware left.
         self.get(&LSR);
@@ -281,7 +290,7 @@ impl Uart {
     /// Fills the empty transmit FIFO from `tx[*sent..]`, and leaves the
     /// transmit interrupt on while bytes are left.
     fn transmit(&mut self, tx: &[u8], sent: &mut usize) {
-        let end = tx.len().min(*sent + FIFO);
+        let end = tx.len().min(*sent + self.fifo);
         for &byte in &tx[*sent..end] {
             self.set(&THR, byte);
         }
