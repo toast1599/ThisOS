@@ -1389,7 +1389,7 @@ mod tests {
     #[test_case]
     fn serial_receives_what_it_transmits_to_com2s_echo() {
         let present = com2_present();
-        let (client, start) = serial_start(3);
+        let (client, start) = serial_start(3, 0);
         if !present {
             let end = run_program_by("serial", |file, _| start_program(file, start), || {});
             assert_eq!(end, End::Exited(1), "serial's status without a UART");
@@ -1434,6 +1434,78 @@ mod tests {
         assert_eq!(received, echoed);
     }
 
+    // The client's queue starts full, so serial's first batch finds no
+    // room and it stops reading; QEMU, which doesn't pace the UART, would
+    // otherwise echo every byte back in a few batches, far short of a full
+    // queue. The 'a's are more than a batch holds, so serial also stops at
+    // a full batch, and the 'b's sent after the drain all come back only if
+    // it then reads again. COM2's echo is on from the echo test; the marker
+    // is sent again so that this test needs no order, and its echo is
+    // skipped.
+    #[cfg(target_arch = "x86_64")]
+    #[test_case]
+    fn serial_stops_reading_while_its_client_is_full() {
+        let present = com2_present();
+        let (client, start) = serial_start(3, thisos_abi::MAX_QUEUED);
+        if !present {
+            let end = run_program_by("serial", |file, _| start_program(file, start), || {});
+            assert_eq!(end, End::Exited(1), "serial's status without a UART");
+            return;
+        }
+        let mut batches = Vec::new();
+        let end = run_program_by(
+            "serial",
+            |file, _| start_program(file, start),
+            || {
+                // The client's close, as the closure ends, ends the driver.
+                let client = Arc::new(client);
+                let send = |bytes: Vec<u8>| {
+                    let sending = client.send(|| {
+                        Ok(Message {
+                            bytes,
+                            handles: Vec::new(),
+                        })
+                    });
+                    assert_eq!(sending, Ok(()), "sending serial the bytes");
+                };
+                let mut first = thisos_hal::ECHO_MARKER.to_vec();
+                first.extend_from_slice(&[b'a'; 5000]);
+                send(first);
+                let closed = [(Waitable::Channel(client.clone()), Signals::PEER_CLOSED)];
+                let slept = wait::wait(
+                    &closed,
+                    &mut [Signals::NONE],
+                    wait::deadline(500_000_000),
+                    &mut Big::none(),
+                );
+                assert_eq!(slept, Err(Error::TimedOut), "sleeping with serial running");
+                while let Ok(batch) = client.receive(|message| Ok(message.bytes)) {
+                    batches.push(batch);
+                }
+                send(vec![b'b'; 100]);
+                let readable = [(Waitable::Channel(client.clone()), Signals::READABLE)];
+                let deadline = wait::deadline(5_000_000_000);
+                while !batches.concat().ends_with(&[b'b'; 100]) {
+                    let ready =
+                        wait::wait(&readable, &mut [Signals::NONE], deadline, &mut Big::none());
+                    assert_eq!(ready, Ok(1), "waiting for serial's 'b's");
+                    let batch = client.receive(|message| Ok(message.bytes));
+                    let Ok(batch) = batch else {
+                        panic!("receiving serial's bytes failed: {batch:?}");
+                    };
+                    batches.push(batch);
+                }
+            },
+        );
+        assert_eq!(end, End::Exited(0));
+        let received = batches.concat();
+        let echo = received
+            .strip_prefix(thisos_hal::ECHO_MARKER)
+            .unwrap_or(&received);
+        let a = echo.iter().take_while(|&&byte| byte == b'a').count();
+        assert_eq!(echo[a..], [b'b'; 100], "after {a} 'a's");
+    }
+
     // IRQ 5 has no device in QEMU, and the UART's interrupts go to IRQ 3,
     // which no object holds, so after the first FIFO's worth the driver
     // waits for a transmit interrupt that never comes.
@@ -1441,7 +1513,7 @@ mod tests {
     #[test_case]
     fn serial_gives_up_on_a_transmit_interrupt_that_never_comes() {
         let present = com2_present();
-        let (client, start) = serial_start(5);
+        let (client, start) = serial_start(5, 0);
         let end = run_program_by(
             "serial",
             |file, _| start_program(file, start),
@@ -1460,9 +1532,10 @@ mod tests {
     }
 
     /// The endpoint serial starts with, carrying COM2's ports, an interrupt
-    /// object for ISA IRQ `line` and an endpoint, and that endpoint's peer.
+    /// object for ISA IRQ `line` and an endpoint, and that endpoint's peer,
+    /// with `queued` empty messages waiting on it.
     #[cfg(target_arch = "x86_64")]
-    fn serial_start(line: u64) -> (Endpoint, Endpoint) {
+    fn serial_start(line: u64, queued: usize) -> (Endpoint, Endpoint) {
         let rights = Rights::READ | Rights::WRITE;
         let (ports, irq) = match (PortRange::cut(0x2f8, 8), Interrupt::cut(line)) {
             (Ok(ports), Ok(irq)) => (ports, irq),
@@ -1473,6 +1546,15 @@ mod tests {
             ),
         };
         let (client, driver) = channel::pair();
+        for _ in 0..queued {
+            let sending = driver.send(|| {
+                Ok(Message {
+                    bytes: Vec::new(),
+                    handles: Vec::new(),
+                })
+            });
+            assert_eq!(sending, Ok(()), "filling the client's queue");
+        }
         let handles = vec![
             (Object::Ports(Arc::new(ports)), rights),
             (Object::Interrupt(Arc::new(irq)), rights),
