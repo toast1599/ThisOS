@@ -76,12 +76,17 @@ fn main(Start { args, handles }: Start) -> u64 {
 /// `init: ` and before CRLF, closes init's end and waits for the driver to
 /// end, which it does once they are in the UART, at once if there is no
 /// UART, or after a second without its interrupt. Where the root resource
-/// grants no ports, as on aarch64, it does nothing.
+/// grants no ports, as on aarch64, it says so and does nothing else.
 fn write_com2(ramdisk: &Handle<Memory>, root: &Handle<Resource>, lines: &[String]) {
     let rights = Rights::READ | Rights::WRITE | Rights::TRANSFER;
     let ports = match root.ports(COM2, 8, rights) {
         Ok(ports) => ports,
-        Err(Error::AccessDenied) => return,
+        // Printed on aarch64 too, so that a denied cut on x86_64, where
+        // the ports exist, can't pass for it.
+        Err(Error::AccessDenied) => {
+            println!("init: serial: cutting COM2's ports failed: AccessDenied");
+            return;
+        }
         Err(e) => panic!("cutting COM2's ports failed: {e:?}"),
     };
     // A machine whose IOAPIC has no line for IRQ 3 still boots.
