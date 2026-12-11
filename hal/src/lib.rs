@@ -212,6 +212,12 @@ pub enum Probe {
 /// it reads [`TestEnd::status`], so that the two can't drift apart.
 pub const PANIC_TEST_FILE: &str = "panic-test";
 
+/// The line a QEMU test writes to COM2 before the bytes it wants echoed.
+/// xtask's peer on COM2 discards everything before it, because the
+/// firmware draws its console on COM2 too and would read its own output,
+/// sent back, as keys.
+pub const ECHO_MARKER: &[u8] = b"thisos-echo\n";
+
 /// How a QEMU test boot ends, which [`Platform::exit_qemu`] reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TestEnd {

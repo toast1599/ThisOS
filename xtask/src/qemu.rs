@@ -1,6 +1,8 @@
 //! Booting images in QEMU.
 
 use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -8,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use ovmf_prebuilt::{FileType, Prebuilt, Source};
-use thisos_hal::{PANIC_TEST_FILE, TestEnd};
+use thisos_hal::{ECHO_MARKER, PANIC_TEST_FILE, TestEnd};
 use thisos_report as report;
 
 use crate::build::{self, Arch, Kernel};
@@ -40,12 +42,16 @@ pub fn steps() -> Vec<String> {
 }
 
 /// Builds, then boots the image in QEMU with a window and serial on the
-/// terminal, in the steps [`steps`] names.
+/// terminal, in the steps [`steps`] names. On x86_64, COM2 is a tab of the
+/// window, `serial1`.
 pub fn run(arch: Arch, release: bool, gdb: bool, cpus: u32) -> Result<()> {
     let image = build::build(arch, release, Kernel::Main)?;
     report::step("QEMU", || {
         let vars = build::target_dir()?.join(format!("ovmf-vars{}.fd", arch.suffix()));
         let mut qemu = qemu(arch, &image.path, &vars, cpus, false)?;
+        if arch == Arch::X86_64 {
+            qemu.args(["-serial", "vc"]);
+        }
         if gdb {
             qemu.args(["-s", "-S"]);
         }
@@ -57,8 +63,9 @@ pub fn run(arch: Arch, release: bool, gdb: bool, cpus: u32) -> Result<()> {
 /// loader's ramdisk, as cargo's runner, and fails unless the kernel reports
 /// success before the timeout. A kernel test runs one panic-expecting test
 /// per boot, so while the kernel reports another to run, this boots it
-/// again with a copy of the ramdisk that names the next. `tcg` uses TCG
-/// even where KVM is usable.
+/// again with a copy of the ramdisk that names the next. On x86_64, COM2
+/// is connected to a peer that echoes every byte after [`ECHO_MARKER`].
+/// `tcg` uses TCG even where KVM is usable.
 pub fn test(arch: Arch, ramdisk: Option<&Path>, cpus: u32, tcg: bool, elf: &Path) -> Result<()> {
     boot_all(elf, |panic_test| {
         boot_test(arch, ramdisk, cpus, tcg, elf, panic_test)
@@ -124,7 +131,13 @@ fn boot_test(
     let mut qemu = qemu(arch, &image, &with_extension(elf, "vars.fd"), cpus, tcg)?;
     qemu.args(["-display", "none"]);
     match arch {
-        Arch::X86_64 => qemu.args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]),
+        Arch::X86_64 => {
+            let port = echo_peer()?;
+            qemu.arg("-chardev")
+                .arg(format!("socket,id=com2,host=127.0.0.1,port={port}"))
+                .args(["-serial", "chardev:com2"])
+                .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
+        }
         // target=native lets the guest open host files too, which only our
         // own test kernels get to do.
         Arch::Aarch64 => qemu.args(["-semihosting-config", "enable=on,target=native"]),
@@ -227,6 +240,65 @@ fn qemu(arch: Arch, image: &Path, vars: &Path, cpus: u32, tcg: bool) -> Result<C
     Ok(qemu)
 }
 
+/// Listens on a free local TCP port, which it returns, for QEMU's
+/// connection, and once [`ECHO_MARKER`] has arrived on it, sends back
+/// every byte after it until QEMU closes it, as a loopback plug on a serial
+/// port does.
+fn echo_peer() -> Result<u16> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .context("listening for QEMU's COM2 connection")?;
+    let port = listener
+        .local_addr()
+        .context("reading the COM2 listener's port")?
+        .port();
+    // QEMU connects as it starts, and the thread ends when QEMU closes the
+    // connection; one that never started leaves it in accept until xtask
+    // exits. An error ends the echo, such as a reset from a killed QEMU,
+    // and a test that needs the echo then fails on its own.
+    thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        // Nagle's delay would only slow the echo, so a failure to turn it
+        // off changes nothing a test checks.
+        let _ = stream.set_nodelay(true);
+        let mut buffer = [0; 4096];
+        let mut seen = Vec::new();
+        let mut echoing = false;
+        while let Ok(len @ 1..) = stream.read(&mut buffer) {
+            let echo = if echoing {
+                &buffer[..len]
+            } else if let Some(rest) = past_marker(&mut seen, &buffer[..len]) {
+                echoing = true;
+                rest
+            } else {
+                continue;
+            };
+            if stream.write_all(echo).is_err() {
+                return;
+            }
+        }
+    });
+    Ok(port)
+}
+
+/// Adds `bytes` to `seen`, the tail of what arrived before them, and
+/// returns what follows the first [`ECHO_MARKER`] once one has arrived.
+/// Otherwise it keeps in `seen` only the bytes a marker split across reads
+/// could start with.
+fn past_marker<'a>(seen: &'a mut Vec<u8>, bytes: &[u8]) -> Option<&'a [u8]> {
+    seen.extend_from_slice(bytes);
+    let Some(at) = seen
+        .windows(ECHO_MARKER.len())
+        .position(|window| window == ECHO_MARKER)
+    else {
+        let keep = seen.len().saturating_sub(ECHO_MARKER.len() - 1);
+        seen.drain(..keep);
+        return None;
+    };
+    Some(&seen[at + ECHO_MARKER.len()..])
+}
+
 fn with_extension(path: &Path, extension: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".");
@@ -245,6 +317,17 @@ fn kvm_usable() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_echo_starts_after_a_marker_split_across_reads() {
+        let mut seen = Vec::new();
+        let (head, tail) = ECHO_MARKER.split_at(4);
+        assert_eq!(past_marker(&mut seen, b"\x1b[2J firmware "), None);
+        assert_eq!(past_marker(&mut seen, head), None);
+        let mut rest = tail.to_vec();
+        rest.extend_from_slice(b"abc");
+        assert_eq!(past_marker(&mut seen, &rest), Some(&b"abc"[..]));
+    }
 
     #[test]
     fn boots_each_panic_test_in_turn_until_none_is_left() {
