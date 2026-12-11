@@ -1380,6 +1380,93 @@ mod tests {
         drop(creator);
     }
 
+    // xtask's peer on COM2 sends back every byte after the echo marker, so
+    // the driver transmits and receives through IRQ 3. The bytes are more
+    // than the 16-byte FIFO and the 8-byte receive trigger, so that the
+    // transmit interrupt refills the FIFO and a pause ends a short batch.
+    // Where there is no UART, as on the laptop, the driver exits with 1.
+    #[cfg(target_arch = "x86_64")]
+    #[test_case]
+    fn serial_receives_what_it_transmits_to_com2s_echo() {
+        let present = com2_present();
+        let rights = Rights::READ | Rights::WRITE;
+        let (ports, irq) = match (PortRange::cut(0x2f8, 8), Interrupt::cut(3)) {
+            (Ok(ports), Ok(irq)) => (ports, irq),
+            (ports, irq) => panic!(
+                "cutting COM2's ports and IRQ failed: {:?}, {:?}",
+                ports.err(),
+                irq.err()
+            ),
+        };
+        let (client, driver) = channel::pair();
+        let handles = vec![
+            (Object::Ports(Arc::new(ports)), rights),
+            (Object::Interrupt(Arc::new(irq)), rights),
+            (Object::Channel(Arc::new(driver)), ENDPOINT_RIGHTS),
+        ];
+        let start = start_message(b"serial\0", handles);
+        if !present {
+            let end = run_program_by("serial", |file, _| start_program(file, start), || {});
+            assert_eq!(end, End::Exited(1), "serial's status without a UART");
+            return;
+        }
+        let echoed: Vec<u8> = (0..=255).cycle().take(300).collect();
+        let mut sent = thisos_hal::ECHO_MARKER.to_vec();
+        sent.extend_from_slice(&echoed);
+        let mut received = Vec::new();
+        let end = run_program_by(
+            "serial",
+            |file, _| start_program(file, start),
+            || {
+                let sending = client.send(|| {
+                    Ok(Message {
+                        bytes: sent,
+                        handles: Vec::new(),
+                    })
+                });
+                assert_eq!(sending, Ok(()), "sending serial the bytes");
+                let client = Arc::new(client);
+                let items = [(Waitable::Channel(client.clone()), Signals::READABLE)];
+                let deadline = wait::deadline(5_000_000_000);
+                while received.len() < echoed.len() {
+                    let ready =
+                        wait::wait(&items, &mut [Signals::NONE], deadline, &mut Big::none());
+                    assert_eq!(
+                        ready,
+                        Ok(1),
+                        "waiting for serial's bytes, after {received:?}"
+                    );
+                    let batch = client.receive(|message| Ok(message.bytes));
+                    let Ok(batch) = batch else {
+                        panic!("receiving serial's bytes failed: {batch:?}");
+                    };
+                    received.extend_from_slice(&batch);
+                }
+                // The client's close ends the driver.
+            },
+        );
+        assert_eq!(end, End::Exited(0));
+        assert_eq!(received, echoed);
+    }
+
+    /// Whether a UART is at COM2: one holds what is written to its scratch
+    /// register, as serial checks. It cuts and frees COM2's ports, so it
+    /// runs while nothing else holds them.
+    #[cfg(target_arch = "x86_64")]
+    fn com2_present() -> bool {
+        use thisos_hal::PortWidth;
+
+        let ports = match PortRange::cut(0x2f8, 8) {
+            Ok(ports) => ports,
+            Err(e) => panic!("cutting COM2's ports failed: {e:?}"),
+        };
+        [0x55u8, 0xaa].into_iter().all(|pattern| {
+            let written = ports.write(7, PortWidth::U8, u64::from(pattern));
+            assert_eq!(written, Ok(()), "writing COM2's scratch register");
+            ports.read(7, PortWidth::U8) == Ok(u32::from(pattern))
+        })
+    }
+
     #[test_case]
     fn handle_syscalls_check_handles_and_rights() {
         let (end, _) = run(UserProgram::Handles, self_handle);

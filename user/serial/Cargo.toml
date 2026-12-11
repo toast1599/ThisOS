@@ -1,0 +1,19 @@
+[package]
+name = "thisos-serial"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "thisos-serial"
+test = false
+bench = false
+
+[dependencies]
+thisos-io.workspace = true
+thisos-rt.workspace = true
+
+[lints]
+workspace = true

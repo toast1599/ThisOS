@@ -286,6 +286,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "thisos-serial"
+version = "0.4.0"
+dependencies = [
+ "thisos-io",
+ "thisos-rt",
+]
+
+[[package]]
 name = "thisos-ustar"
 version = "0.4.0"
 

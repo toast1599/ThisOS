@@ -4,7 +4,8 @@
 //! channel, both on one CPU, where `ping` times every round trip; then a
 //! pair for each other CPU, with `ping` on that same CPU and `pong` on the
 //! other, where it times the 16-byte one. Once the last pair has ended it
-//! prints every time, and reports how each program ended.
+//! starts `serial` on COM2, writes every time and how each program ended
+//! to it, and waits for it to end; then it prints them.
 
 #![no_std]
 #![no_main]
@@ -17,9 +18,15 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use thisos_rt::{Channel, Error, Handle, Memory, Process, Signals, Start, Unknown, println};
+use thisos_rt::{
+    Channel, Error, Handle, Memory, Process, Resource, Rights, Signals, Start, Unknown, println,
+};
 
 thisos_rt::entry!(main);
+
+/// COM2's first port and its ISA IRQ.
+const COM2: u16 = 0x2f8;
+const COM2_IRQ: u8 = 3;
 
 fn main(Start { args, handles }: Start) -> u64 {
     // The kernel's arguments are init's name and the number of CPUs
@@ -31,10 +38,11 @@ fn main(Start { args, handles }: Start) -> u64 {
     let Ok(cpus) = cpus.parse::<usize>() else {
         panic!("the kernel's CPU count {cpus:?} isn't a number");
     };
-    let Ok([_process, ramdisk, _root]) = <[_; 3]>::try_from(handles) else {
+    let Ok([_process, ramdisk, root]) = <[_; 3]>::try_from(handles) else {
         panic!("the kernel started init without three handles");
     };
     let ramdisk: Handle<Memory> = ramdisk.cast();
+    let root: Handle<Resource> = root.cast();
 
     let hellos: Vec<_> = (0..cpus).map(|cpu| greet(&ramdisk, cpu)).collect();
     let fault = start(&ramdisk, &["fault"], Vec::new(), None);
@@ -53,13 +61,62 @@ fn main(Start { args, handles }: Start) -> u64 {
     for cpu in core::iter::once(home).chain((0..cpus).filter(|&cpu| cpu != home)) {
         ends.push((cpu, talk(&ramdisk, home, cpu, &mut lines)));
     }
-    // Printed only once every pair has ended, so that the kernel's lines
-    // for each end don't come between them, and one screen holds them all.
-    for line in lines {
+    lines.push(format!("{hellos}, {fault}, {}", talked(&ends)));
+    // Printed only once every pair and serial have ended, so that the
+    // kernel's lines for each end don't come between them, one screen
+    // holds them all, and the summary is the last.
+    write_com2(&ramdisk, &root, &lines);
+    for line in &lines {
         println!("init: {line}");
     }
-    println!("init: {hellos}, {fault}, {}", talked(&ends));
     0
+}
+
+/// Starts `serial` with COM2's ports and IRQ, sends it `lines`, each after
+/// `init: ` and before CRLF, closes init's end and waits for the driver to
+/// end, which it does once they are in the UART, or at once if there is no
+/// UART. Where the root resource grants no ports, as on aarch64, it does
+/// nothing.
+fn write_com2(ramdisk: &Handle<Memory>, root: &Handle<Resource>, lines: &[String]) {
+    let rights = Rights::READ | Rights::WRITE | Rights::TRANSFER;
+    let ports = match root.ports(COM2, 8, rights) {
+        Ok(ports) => ports,
+        Err(Error::AccessDenied) => return,
+        Err(e) => panic!("cutting COM2's ports failed: {e:?}"),
+    };
+    // A machine whose IOAPIC has no line for IRQ 3 still boots.
+    let irq = match root.interrupt(COM2_IRQ, rights) {
+        Ok(irq) => irq,
+        Err(e) => {
+            println!("init: serial: cutting IRQ {COM2_IRQ} failed: {e:?}");
+            return;
+        }
+    };
+    let (com2, client) = channel();
+    let handles = vec![
+        ports.into_unknown(),
+        irq.into_unknown(),
+        client.into_unknown(),
+    ];
+    let serial = start(ramdisk, &["serial"], handles, None);
+    let mut text = String::new();
+    for line in lines {
+        text.push_str("init: ");
+        text.push_str(line);
+        text.push_str("\r\n");
+    }
+    // A driver that found no UART has already closed its end.
+    match com2.send(text.as_bytes(), Vec::new()) {
+        Ok(()) | Err((Error::PeerClosed, _)) => {}
+        Err((e, _)) => panic!("sending serial init's lines failed: {e:?}"),
+    }
+    drop(com2);
+    match end(&serial) {
+        Ok(0) => {}
+        Ok(1) => println!("init: serial: no UART at {COM2:#x}"),
+        Ok(status) => println!("init: serial exited with status {status:#x}"),
+        Err(e) => panic!("serial's status: {e:?}"),
+    }
 }
 
 /// Starts a `hello` on `cpu` with the argument `CPU n`, and returns the
