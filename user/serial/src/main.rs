@@ -5,8 +5,10 @@
 //! of each message the client sends, closing any handles in it. While the
 //! client's queue is full it stops reading, and the UART drops what
 //! overruns its FIFO. It exits with status 0 once the client has closed its
-//! end and every byte the client sent is in the UART, and with 1 if there
-//! is no UART at the ports.
+//! end and every byte the client sent is in the UART, with 1 if there is no
+//! UART at the ports, and with 2 if a transmit interrupt it waits for
+//! doesn't come within [`TRANSMIT_TIMEOUT`], as when the UART's IRQ isn't
+//! the one its interrupt object has.
 
 #![no_std]
 #![no_main]
@@ -15,6 +17,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use core::time::Duration;
 
 use thisos_io::{Irq, ReadOnly, ReadWrite, Readable, Register, Writable, WriteOnly};
 use thisos_rt::{Channel, Error, Handle, Ports, Signals, Start, WaitItem};
@@ -79,6 +82,10 @@ const DIVISOR: u16 = 1;
 /// The bytes the transmit FIFO holds.
 const FIFO: usize = 16;
 
+/// How long the driver waits for a transmit interrupt, far longer than the
+/// 1.4 ms a full FIFO takes to send at 115200 baud.
+const TRANSMIT_TIMEOUT: Duration = Duration::from_secs(1);
+
 fn main(Start { handles, .. }: Start) -> u64 {
     let Ok([ports, irq, client]) = <[_; 3]>::try_from(handles) else {
         panic!("serial didn't start with three handles");
@@ -91,14 +98,15 @@ fn main(Start { handles, .. }: Start) -> u64 {
         return 1;
     }
     uart.init();
-    serve(&mut uart, &Irq::new(irq.cast()), &client.cast());
+    let status = serve(&mut uart, &Irq::new(irq.cast()), &client.cast());
     uart.set(&IER, 0);
-    0
+    status
 }
 
 /// Moves bytes between `uart` and `client` until the client has closed its
-/// end and the bytes it sent are in the UART.
-fn serve(uart: &mut Uart, irq: &Irq, client: &Handle<Channel>) {
+/// end and the bytes it sent are in the UART, and returns 0, or 2 once a
+/// transmit interrupt it waits for doesn't come in time.
+fn serve(uart: &mut Uart, irq: &Irq, client: &Handle<Channel>) -> u64 {
     // tx[sent..] is what the client sent that the UART hasn't taken yet,
     // and rx what the UART received that the client hasn't.
     let mut tx = Vec::new();
@@ -120,8 +128,13 @@ fn serve(uart: &mut Uart, irq: &Irq, client: &Handle<Channel>) {
             WaitItem::new(client, wanted),
         ];
         let count = if wanted == Signals::NONE { 1 } else { 2 };
-        if let Err(e) = thisos_rt::wait(&mut items[..count], None) {
-            panic!("waiting for the UART or the client failed: {e:?}");
+        // Without the timeout, a client that waits for the driver to end,
+        // as init does, would hang with it.
+        let timeout = uart.transmitting().then_some(TRANSMIT_TIMEOUT);
+        match thisos_rt::wait(&mut items[..count], timeout) {
+            Ok(_) => {}
+            Err(Error::TimedOut) => return 2,
+            Err(e) => panic!("waiting for the UART or the client failed: {e:?}"),
         }
         if items[0].observed().contains(Signals::TRIGGERED) {
             uart.service(&mut rx, &tx, &mut sent);
@@ -158,6 +171,7 @@ fn serve(uart: &mut Uart, irq: &Irq, client: &Handle<Channel>) {
             }
         }
     }
+    0
 }
 
 /// A 16550 at the ports, and the interrupts enabled on it.
@@ -207,6 +221,11 @@ impl Uart {
         self.get(&LSR);
         self.get(&MSR);
         self.enable(IER_RECEIVED, true);
+    }
+
+    /// Whether the transmit interrupt is on, so that one is due.
+    fn transmitting(&self) -> bool {
+        self.ier & IER_TRANSMIT != 0
     }
 
     /// Turns the interrupts in `bits` on or off.

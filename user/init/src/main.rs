@@ -74,9 +74,9 @@ fn main(Start { args, handles }: Start) -> u64 {
 
 /// Starts `serial` with COM2's ports and IRQ, sends it `lines`, each after
 /// `init: ` and before CRLF, closes init's end and waits for the driver to
-/// end, which it does once they are in the UART, or at once if there is no
-/// UART. Where the root resource grants no ports, as on aarch64, it does
-/// nothing.
+/// end, which it does once they are in the UART, at once if there is no
+/// UART, or after a second without its interrupt. Where the root resource
+/// grants no ports, as on aarch64, it does nothing.
 fn write_com2(ramdisk: &Handle<Memory>, root: &Handle<Resource>, lines: &[String]) {
     let rights = Rights::READ | Rights::WRITE | Rights::TRANSFER;
     let ports = match root.ports(COM2, 8, rights) {
@@ -114,6 +114,7 @@ fn write_com2(ramdisk: &Handle<Memory>, root: &Handle<Resource>, lines: &[String
     match end(&serial) {
         Ok(0) => {}
         Ok(1) => println!("init: serial: no UART at {COM2:#x}"),
+        Ok(2) => println!("init: serial: no interrupt from the UART at {COM2:#x}"),
         Ok(status) => println!("init: serial exited with status {status:#x}"),
         Err(e) => panic!("serial's status: {e:?}"),
     }

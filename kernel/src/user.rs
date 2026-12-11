@@ -1389,22 +1389,7 @@ mod tests {
     #[test_case]
     fn serial_receives_what_it_transmits_to_com2s_echo() {
         let present = com2_present();
-        let rights = Rights::READ | Rights::WRITE;
-        let (ports, irq) = match (PortRange::cut(0x2f8, 8), Interrupt::cut(3)) {
-            (Ok(ports), Ok(irq)) => (ports, irq),
-            (ports, irq) => panic!(
-                "cutting COM2's ports and IRQ failed: {:?}, {:?}",
-                ports.err(),
-                irq.err()
-            ),
-        };
-        let (client, driver) = channel::pair();
-        let handles = vec![
-            (Object::Ports(Arc::new(ports)), rights),
-            (Object::Interrupt(Arc::new(irq)), rights),
-            (Object::Channel(Arc::new(driver)), ENDPOINT_RIGHTS),
-        ];
-        let start = start_message(b"serial\0", handles);
+        let (client, start) = serial_start(3);
         if !present {
             let end = run_program_by("serial", |file, _| start_program(file, start), || {});
             assert_eq!(end, End::Exited(1), "serial's status without a UART");
@@ -1447,6 +1432,53 @@ mod tests {
         );
         assert_eq!(end, End::Exited(0));
         assert_eq!(received, echoed);
+    }
+
+    // IRQ 5 has no device in QEMU, and the UART's interrupts go to IRQ 3,
+    // which no object holds, so after the first FIFO's worth the driver
+    // waits for a transmit interrupt that never comes.
+    #[cfg(target_arch = "x86_64")]
+    #[test_case]
+    fn serial_gives_up_on_a_transmit_interrupt_that_never_comes() {
+        let present = com2_present();
+        let (client, start) = serial_start(5);
+        let end = run_program_by(
+            "serial",
+            |file, _| start_program(file, start),
+            || {
+                let sending = client.send(|| {
+                    Ok(Message {
+                        bytes: vec![b'x'; 32],
+                        handles: Vec::new(),
+                    })
+                });
+                assert_eq!(sending, Ok(()), "sending serial the bytes");
+            },
+        );
+        let status = if present { 2 } else { 1 };
+        assert_eq!(end, End::Exited(status));
+    }
+
+    /// The endpoint serial starts with, carrying COM2's ports, an interrupt
+    /// object for ISA IRQ `line` and an endpoint, and that endpoint's peer.
+    #[cfg(target_arch = "x86_64")]
+    fn serial_start(line: u64) -> (Endpoint, Endpoint) {
+        let rights = Rights::READ | Rights::WRITE;
+        let (ports, irq) = match (PortRange::cut(0x2f8, 8), Interrupt::cut(line)) {
+            (Ok(ports), Ok(irq)) => (ports, irq),
+            (ports, irq) => panic!(
+                "cutting COM2's ports and IRQ {line} failed: {:?}, {:?}",
+                ports.err(),
+                irq.err()
+            ),
+        };
+        let (client, driver) = channel::pair();
+        let handles = vec![
+            (Object::Ports(Arc::new(ports)), rights),
+            (Object::Interrupt(Arc::new(irq)), rights),
+            (Object::Channel(Arc::new(driver)), ENDPOINT_RIGHTS),
+        ];
+        (client, start_message(b"serial\0", handles))
     }
 
     /// Whether a UART is at COM2: one holds what is written to its scratch
