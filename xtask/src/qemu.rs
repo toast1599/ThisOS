@@ -253,11 +253,16 @@ fn echo_peer() -> Result<u16> {
         .port();
     // QEMU connects as it starts, and the thread ends when QEMU closes the
     // connection; one that never started leaves it in accept until xtask
-    // exits. An error ends the echo, such as a reset from a killed QEMU,
-    // and a test that needs the echo then fails on its own.
+    // exits. An error ends the echo, and goes to the test's log, so that a
+    // test that then times out waiting for the echo isn't blamed on the
+    // driver.
     thread::spawn(move || {
-        let Ok((mut stream, _)) = listener.accept() else {
-            return;
+        let mut stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                eprintln!("xtask: COM2 echo: accepting QEMU's connection failed: {e}");
+                return;
+            }
         };
         // Nagle's delay would only slow the echo, so a failure to turn it
         // off changes nothing a test checks.
@@ -265,7 +270,15 @@ fn echo_peer() -> Result<u16> {
         let mut buffer = [0; 4096];
         let mut seen = Vec::new();
         let mut echoing = false;
-        while let Ok(len @ 1..) = stream.read(&mut buffer) {
+        loop {
+            let len = match stream.read(&mut buffer) {
+                Ok(0) => return,
+                Ok(len) => len,
+                Err(e) => {
+                    eprintln!("xtask: COM2 echo: reading failed: {e}");
+                    return;
+                }
+            };
             let echo = if echoing {
                 &buffer[..len]
             } else if let Some(rest) = past_marker(&mut seen, &buffer[..len]) {
@@ -274,7 +287,8 @@ fn echo_peer() -> Result<u16> {
             } else {
                 continue;
             };
-            if stream.write_all(echo).is_err() {
+            if let Err(e) = stream.write_all(echo) {
+                eprintln!("xtask: COM2 echo: writing failed: {e}");
                 return;
             }
         }
