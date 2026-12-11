@@ -1,14 +1,15 @@
 //! A driver for a 16550 UART. Its handles are the UART's 8 ports, its
 //! interrupt object and a channel to its client, in that order. It runs
 //! the line at 115200 baud, 8N1, with its FIFOs on where it has them, sends
-//! the client each batch of bytes the UART receives as a message, and
-//! transmits the bytes of each message the client sends, closing any
-//! handles in it. While the client's queue is full it stops reading, and
-//! the UART drops what overruns its FIFO. It exits with status 0 once the
-//! client has closed its end and every byte the client sent is in the UART,
-//! with 1 if there is no UART at the ports, and with 2 if a transmit
-//! interrupt it waits for doesn't come within [`TRANSMIT_TIMEOUT`], as when
-//! the UART's IRQ isn't the one its interrupt object has.
+//! the client each batch of at most [`BATCH`] bytes the UART receives as a
+//! message, and transmits the bytes of each message the client sends,
+//! closing any handles in it. While the client's queue is full it stops
+//! reading, and the UART drops what overruns its FIFO. It exits with status
+//! 0 once the client has closed its end and every byte the client sent is
+//! in the UART, with 1 if there is no UART at the ports, and with 2 if a
+//! transmit interrupt it waits for doesn't come within
+//! [`TRANSMIT_TIMEOUT`], as when the UART's IRQ isn't the one its interrupt
+//! object has.
 
 #![no_std]
 #![no_main]
@@ -83,6 +84,11 @@ const DIVISOR: u16 = 1;
 
 /// The bytes a 16550's transmit FIFO holds.
 const FIFO: usize = 16;
+
+/// The most received bytes the driver sends the client in one message. A
+/// UART that QEMU doesn't pace could otherwise fill one past
+/// `MAX_MESSAGE_BYTES` in a single pass over its interrupts.
+const BATCH: usize = 4 << 10;
 
 /// How long the driver waits for a transmit interrupt, far longer than the
 /// 1.4 ms a full FIFO takes to send at 115200 baud.
@@ -261,8 +267,13 @@ impl Uart {
             }
             match iir & IIR_ID {
                 IIR_RECEIVED | IIR_TIMEOUT => {
-                    while self.get(&LSR) & LSR_DATA != 0 {
+                    while rx.len() < BATCH && self.get(&LSR) & LSR_DATA != 0 {
                         rx.push(self.get(&RBR));
+                    }
+                    // The UART keeps the rest, and with the interrupt off
+                    // stops reporting it, until the batch is sent.
+                    if rx.len() == BATCH {
+                        self.enable(IER_RECEIVED, false);
                     }
                 }
                 IIR_TRANSMIT => self.transmit(tx, sent),
