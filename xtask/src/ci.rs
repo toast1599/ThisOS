@@ -79,11 +79,17 @@ pub fn steps(scope: &Scope) -> Result<Vec<Step>> {
     }
     // The user crates have aarch64-only code too, which the x86_64 pass
     // above never compiles.
-    let aarch64: Vec<&str> = [KERNEL, "thisos-arch-aarch64", "thisos-rt", "thisos-loader"]
-        .into_iter()
-        .chain(ramdisk::PROGRAMS)
-        .filter(|name| scope.has(name))
-        .collect();
+    let aarch64: Vec<&str> = [
+        KERNEL,
+        "thisos-arch-aarch64",
+        "thisos-rt",
+        "thisos-loader",
+        "thisos-io",
+    ]
+    .into_iter()
+    .chain(ramdisk::PROGRAMS)
+    .filter(|name| scope.has(name))
+    .collect();
     if !aarch64.is_empty() {
         steps.push(Step::new(Name::grouped("clippy", "aarch64"), move || {
             let mut aarch64_clippy = cargo();

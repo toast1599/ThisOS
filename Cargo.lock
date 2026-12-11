@@ -206,6 +206,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "thisos-io"
+version = "0.4.0"
+dependencies = [
+ "thisos-rt",
+]
+
+[[package]]
 name = "thisos-kernel"
 version = "0.4.0"
 dependencies = [

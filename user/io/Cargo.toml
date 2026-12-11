@@ -1,0 +1,20 @@
+[package]
+name = "thisos-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Every call is a port or wait syscall, which only runs under ThisOS, so it
+# has no host tests; the serial driver's kernel test runs it.
+[lib]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+thisos-rt.workspace = true
+
+[lints]
+workspace = true
