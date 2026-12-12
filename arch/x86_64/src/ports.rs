@@ -8,7 +8,9 @@ use x86_64::instructions::port::Port;
 
 /// The ports the kernel uses: the PICs, the PIT and port B, which gates
 /// PIT channel 2, the RTC, the POST port, QEMU's debug exit, which the
-/// kernel writes 4 bytes to, and COM1.
+/// kernel writes 4 bytes to, and COM1. Then the aliases Intel's PCHs
+/// decode to the same PICs, PIT, port B and RTC, which reach those devices
+/// as surely.
 pub const WITHHELD: &[Range<u32>] = &[
     0x20..0x22,
     0x40..0x44,
@@ -18,6 +20,25 @@ pub const WITHHELD: &[Range<u32>] = &[
     0xa0..0xa2,
     0xf4..0xf8,
     0x3f8..0x400,
+    0x24..0x26,
+    0x28..0x2a,
+    0x2c..0x2e,
+    0x30..0x32,
+    0x34..0x36,
+    0x38..0x3a,
+    0x3c..0x3e,
+    0xa4..0xa6,
+    0xa8..0xaa,
+    0xac..0xae,
+    0xb0..0xb2,
+    0xb4..0xb6,
+    0xb8..0xba,
+    0xbc..0xbe,
+    0x50..0x54,
+    0x63..0x64,
+    0x65..0x66,
+    0x67..0x68,
+    0x74..0x78,
 ];
 
 /// Reads `width` from `port`; see `Platform::port_read`.

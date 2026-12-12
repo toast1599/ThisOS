@@ -566,8 +566,9 @@ pub trait Platform {
     /// half a second, and not again for half a second. For tests.
     fn rtc_periodic(on: bool);
 
-    /// The I/O ports the root resource never grants, because the kernel
-    /// uses them: every port where the architecture has none.
+    /// The I/O ports the root resource never grants, because they reach
+    /// devices the kernel drives: every port where the architecture has
+    /// none.
     fn withheld_ports() -> &'static [Range<u32>];
 
     /// Reads `width` from the I/O port `port` and the ones after it that
