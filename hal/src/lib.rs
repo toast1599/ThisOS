@@ -204,6 +204,10 @@ pub enum Probe {
     /// CPU an NMI and spins, which traps with [`Trap::Other`] on vector 2.
     /// The catch checks that the NMI's path gave user code's base back.
     NmiWithUserGs,
+    /// Runs the instruction LLVM emits for a trap, as `unreachable` and
+    /// `abort` lower to: `ud2` on x86_64 and `brk #1` on aarch64. Each traps
+    /// with [`Trap::Other`], which the kernel doesn't resume past.
+    Abort,
 }
 
 /// The ramdisk file that names which test that expects a panic a QEMU test

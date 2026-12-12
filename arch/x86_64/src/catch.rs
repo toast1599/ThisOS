@@ -59,6 +59,8 @@ global_asm!(
     "je 7f",
     "cmp rdi, 7",
     "je 9f",
+    "cmp rdi, 8",
+    "je 10f",
     "1:",
     "pause",
     "jmp 1b",
@@ -90,6 +92,9 @@ global_asm!(
     "9:",
     "sti",
     "jmp 1b",
+    "10:",
+    "ud2",
+    "jmp 10b",
     ".globl thisos_catch_landing",
     ".hidden thisos_catch_landing",
     "thisos_catch_landing:",
@@ -143,6 +148,7 @@ pub fn catch(probe: Probe) {
         Probe::SpinUserAccessOpen => 5,
         Probe::NmiWithUserGs => 6,
         Probe::SpinInterruptsOn => 7,
+        Probe::Abort => 8,
     };
     if probe == Probe::ExecuteUser {
         assert!(
@@ -170,6 +176,7 @@ pub fn catch(probe: Probe) {
         // The spins with AC set or after sti reach no memory, and the landing
         // clears AC again; trap::init checked that the CPU has stac and clac.
         // An interrupt the sti lets in goes to its handler as in any spin.
+        // The abort probe reaches no memory, and only traps.
         // The NMI probe runs with interrupts off and reaches no memory after
         // its SWAPGS, so nothing but its NMI, whose stub swaps by
         // IA32_GS_BASE, runs on user code's base, and the landing swaps the
@@ -199,7 +206,8 @@ pub fn catch(probe: Probe) {
         | Probe::WriteReadOnly
         | Probe::ExecuteNoExecute
         | Probe::ReadUser
-        | Probe::ExecuteUser => run(),
+        | Probe::ExecuteUser
+        | Probe::Abort => run(),
     }
     let landed_on_user_gs = LANDED_ON_USER_GS.swap(false, Ordering::Relaxed);
     assert_eq!(
@@ -221,7 +229,8 @@ pub fn target(probe: Probe) -> Option<u64> {
         | Probe::Spin
         | Probe::SpinInterruptsOn
         | Probe::SpinUserAccessOpen
-        | Probe::NmiWithUserGs => None,
+        | Probe::NmiWithUserGs
+        | Probe::Abort => None,
     }
 }
 
