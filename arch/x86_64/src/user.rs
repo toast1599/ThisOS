@@ -667,6 +667,17 @@ global_asm!(
     "syscall",
     "ud2",
     ".org thisos_user_programs + 15 * {slot}, 0xcc",
+    // StopTimer. wrmsr in ring 3 raises #GP; this one would mask the LVT
+    // timer entry.
+    "mov ecx, 0x832",
+    "mov eax, 0x10000",
+    "xor edx, edx",
+    "wrmsr",
+    "xor edi, edi",
+    "mov eax, {exit}",
+    "syscall",
+    "ud2",
+    ".org thisos_user_programs + 16 * {slot}, 0xcc",
     ".popsection",
     exit = const Syscall::Exit.number(),
     user_flags = const USER_FLAGS.bits(),
@@ -721,7 +732,7 @@ const USER_FLAGS: RFlags = RFlags::DIRECTION_FLAG
     .union(RFlags::NESTED_TASK);
 
 unsafe extern "C" {
-    static thisos_user_programs: [u8; 15 * SLOT];
+    static thisos_user_programs: [u8; 16 * SLOT];
 }
 
 /// Writes `program` at the start of `frame`, through the physical-memory
@@ -743,6 +754,7 @@ pub fn write_program(phys_offset: VirtAddr, frame: &mut Frame, program: UserProg
         UserProgram::MaskInterrupts => 12,
         UserProgram::ThreadRegisters => 13,
         UserProgram::DescriptorTable => 14,
+        UserProgram::StopTimer => 15,
     };
     let source = (&raw const thisos_user_programs)
         .cast::<u8>()

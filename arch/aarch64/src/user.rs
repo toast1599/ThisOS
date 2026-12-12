@@ -646,6 +646,13 @@ global_asm!(
     "svc #0",
     "udf #0",
     ".org thisos_user_programs + 15 * {slot}, 0",
+    // StopTimer: CNTV is the kernel's tick, so EL0 may not write it.
+    "msr cntv_ctl_el0, xzr",
+    "mov x0, #0",
+    "mov x8, #{exit}",
+    "svc #0",
+    "udf #0",
+    ".org thisos_user_programs + 16 * {slot}, 0",
     ".popsection",
     exit = const Syscall::Exit.number(),
     write = const Syscall::Write.number(),
@@ -694,7 +701,7 @@ global_asm!(
 );
 
 unsafe extern "C" {
-    static thisos_user_programs: [u8; 15 * SLOT];
+    static thisos_user_programs: [u8; 16 * SLOT];
 }
 
 /// Writes `program` at the start of `frame`, through the physical-memory
@@ -716,6 +723,7 @@ pub fn write_program(phys_offset: u64, frame: &mut Frame, program: UserProgram) 
         UserProgram::MaskInterrupts => 12,
         UserProgram::ThreadRegisters => 13,
         UserProgram::DescriptorTable => 14,
+        UserProgram::StopTimer => 15,
     };
     let source = (&raw const thisos_user_programs)
         .cast::<u8>()

@@ -353,6 +353,10 @@ pub enum UserProgram {
     /// with status 0 if that runs, and on x86_64 with status 2 first if
     /// CPUID reports no UMIP.
     DescriptorTable,
+    /// Turns off the timer that drives the kernel's tick, which user code
+    /// may not do: `wrmsr` to the x2APIC timer's LVT on x86_64, and
+    /// `msr cntv_ctl_el0, xzr` on aarch64. Exits with status 0 if that runs.
+    StopTimer,
 }
 
 /// The most frames [`Cpu::backtrace`] reports.

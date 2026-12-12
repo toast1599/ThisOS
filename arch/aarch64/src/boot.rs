@@ -6,7 +6,7 @@ use core::ops::Range;
 use core::ptr::addr_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use aarch64_cpu::registers::{CNTKCTL_EL1, CPACR_EL1, ReadWriteable};
+use aarch64_cpu::registers::{CNTKCTL_EL1, CPACR_EL1, ReadWriteable, Writeable};
 use limine::BaseRevision;
 use limine::request::{DtbRequest, FramebufferRequest, HhdmRequest, MemmapRequest, ModulesRequest};
 use thisos_fdt::{Fdt, HEADER_SIZE};
@@ -133,8 +133,11 @@ pub unsafe fn boot_info(trap: TrapHandler<Aarch64>) -> BootInfo<Aarch64> {
     // User code may not use FP or SIMD, whose registers the kernel doesn't
     // save (ADR 0010), and the kernel's own target has none.
     CPACR_EL1.modify(CPACR_EL1::FPEN::TrapEl0El1);
-    // User code reads the virtual counter, as x86_64's reads the TSC.
-    CNTKCTL_EL1.modify(CNTKCTL_EL1::EL0VCTEN::TrappedNone);
+    // User code reads the virtual counter, as x86_64's reads the TSC, and
+    // nothing else of the timers. The loader's value is UNKNOWN, and its
+    // EL0VTEN or EL0PTEN would let user code stop the kernel's tick, so the
+    // whole register is written.
+    CNTKCTL_EL1.write(CNTKCTL_EL1::EL0VCTEN::TrappedNone);
     // Whatever the firmware or Limine left there would reach user code.
     sysreg::clear_tpidrro_el0();
     assert!(

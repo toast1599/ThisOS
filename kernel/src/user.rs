@@ -1806,6 +1806,23 @@ mod tests {
         );
     }
 
+    // User code that turned the tick's timer off would never be preempted.
+    // QEMU's firmware and Limine leave CNTKCTL_EL1 clear, so on aarch64 this
+    // checks only that the kernel doesn't set EL0VTEN itself.
+    // x86_64's wrmsr follows 12 bytes of register loads.
+    #[test_case]
+    fn stopping_the_timer_kills_the_thread() {
+        let (end, code) = run(UserProgram::StopTimer, |_, _| 0);
+        #[cfg(target_arch = "x86_64")]
+        let at = code + 12;
+        #[cfg(target_arch = "aarch64")]
+        let at = code;
+        assert!(
+            matches!(end, End::Killed { trap: Trap::Other { .. }, ip } if ip == at),
+            "{end:?}"
+        );
+    }
+
     // A descriptor table's address tells user code where the kernel keeps
     // each CPU's state. x86_64 hides it only where the CPU has UMIP, which
     // CI's CPU model and the test laptop do.
