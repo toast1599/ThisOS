@@ -102,6 +102,16 @@ mod tests {
         );
     }
 
+    // TODO(audit 08-03): fails on aarch64 while trap.rs reports every EL1
+    // brk as a breakpoint and resumes past it; only brk #0xf000, which
+    // Cpu::breakpoint runs, should be one.
+    // Resumed, the kernel would run on from the instruction after an
+    // unreachable or an abort, usually the next function's first bytes.
+    #[test_case]
+    fn the_trap_instruction_traps() {
+        testing::expect_trap(|trap| matches!(trap, Trap::Other { .. }), Probe::Abort);
+    }
+
     // Passes by returning, as breakpoint_returns does.
     #[test_case]
     fn a_spurious_interrupt_returns() {

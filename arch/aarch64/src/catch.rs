@@ -60,6 +60,8 @@ global_asm!(
     "b.eq 5f",
     "cmp x0, #5",
     "b.eq 6f",
+    "cmp x0, #6",
+    "b.eq 7f",
     "1:",
     "yield",
     "b 1b",
@@ -79,6 +81,9 @@ global_asm!(
     "6:",
     "msr pan, #0",
     "b 1b",
+    "7:",
+    "brk #1",
+    "b 7b",
     ".globl thisos_catch_landing",
     ".hidden thisos_catch_landing",
     "thisos_catch_landing:",
@@ -119,6 +124,7 @@ pub fn catch(probe: Probe) {
         Probe::WriteReadOnly => 3,
         Probe::ExecuteNoExecute | Probe::ExecuteUser => 4,
         Probe::SpinUserAccessOpen => 5,
+        Probe::Abort => 6,
         Probe::NmiWithUserGs => panic!("aarch64 has no NMI or GS base to probe"),
         Probe::SpinInterruptsOn => panic!("SpinInterruptsOn isn't ported to aarch64"),
     };
@@ -135,8 +141,8 @@ pub fn catch(probe: Probe) {
         // which only returns; and the user probe page, which the read can't
         // change, and which the call can't run, since every user page is
         // PXN. The spin with PAN clear reaches no memory, and the landing
-        // sets PAN again. The C ABI clobbers cover x9, x10, x30 and the
-        // flags.
+        // sets PAN again. The abort probe reaches no memory, and only
+        // traps. The C ABI clobbers cover x9, x10, x30 and the flags.
         unsafe {
             asm!(
                 "bl thisos_catch",
@@ -160,7 +166,8 @@ pub fn catch(probe: Probe) {
         | Probe::ReadUser
         | Probe::ExecuteUser
         | Probe::NmiWithUserGs
-        | Probe::SpinInterruptsOn => run(),
+        | Probe::SpinInterruptsOn
+        | Probe::Abort => run(),
     }
 }
 
@@ -176,7 +183,8 @@ pub fn target(probe: Probe) -> Option<u64> {
         | Probe::Spin
         | Probe::SpinInterruptsOn
         | Probe::SpinUserAccessOpen
-        | Probe::NmiWithUserGs => None,
+        | Probe::NmiWithUserGs
+        | Probe::Abort => None,
     }
 }
 
