@@ -333,8 +333,11 @@ const EC_DATA_ABORT_EL0: u8 = 0x24;
 const EC_DATA_ABORT_EL1: u8 = 0x25;
 const EC_SVC64: u8 = 0x15;
 const EC_BRK: u8 = 0x3c;
-/// The immediate of an `svc`, in its `ESR_EL1` syndrome.
-const SVC_IMMEDIATE: u64 = 0xffff;
+/// The immediate of an `svc` or a `brk`, in its `ESR_EL1` syndrome.
+const IMMEDIATE: u64 = 0xffff;
+/// The `brk` immediate that [`Aarch64::breakpoint`] runs, LLVM's
+/// `debugtrap`.
+const BREAKPOINT: u64 = 0xf000;
 
 // ESR_EL1 syndrome bits of an abort.
 /// FAR doesn't hold the faulting address.
@@ -362,8 +365,10 @@ fn sync(frame: &mut TrapFrame) -> Trap {
     };
     match class(frame.esr) {
         // Only svc #0 is a syscall, so that the other immediates stay free.
-        EC_SVC64 if frame.entry() == EL0_SYNC && frame.esr & SVC_IMMEDIATE == 0 => Trap::Syscall,
-        EC_BRK => {
+        EC_SVC64 if frame.entry() == EL0_SYNC && frame.esr & IMMEDIATE == 0 => Trap::Syscall,
+        // LLVM's trap, which unreachable and abort lower to, is brk #1, and
+        // resuming past it runs on into whatever follows.
+        EC_BRK if frame.entry() == EL0_SYNC || frame.esr & IMMEDIATE == BREAKPOINT => {
             frame.elr = frame.elr.wrapping_add(4);
             Trap::Breakpoint
         }
