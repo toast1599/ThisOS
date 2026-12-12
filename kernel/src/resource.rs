@@ -166,6 +166,22 @@ mod tests {
         drop((cut(0x22, 0x1e), cut(0x3f0, 8), cut(0xf8, 1), cut(0x400, 1)));
     }
 
+    // TODO(audit 07-01): fails while ports::WITHHELD lists only the
+    // canonical ports; add these aliases, and change the 0x22..0x40 cut
+    // above, which holds the first PIC's.
+    // Intel's PCHs decode these as aliases of the 8259s, the 8254, port B
+    // and the RTC, so a driver granted one drives a device the kernel does.
+    #[cfg(target_arch = "x86_64")]
+    #[test_case]
+    fn x86_64_withholds_the_aliases_of_the_kernels_ports() {
+        let pics = (0x24..0x40).chain(0xa4..0xc0).filter(|port| port % 4 < 2);
+        let others = [0x50, 0x52, 0x53, 0x63, 0x65, 0x67, 0x74, 0x75, 0x76, 0x77];
+        for port in pics.chain(others) {
+            let error = PortRange::cut(port, 1).err();
+            assert_eq!(error, Some(Error::AccessDenied), "port {port:#x}");
+        }
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[test_case]
     fn live_ranges_dont_overlap_and_free_their_ports_when_dropped() {
