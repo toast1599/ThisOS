@@ -184,8 +184,9 @@ fn write_hook(path: &Path) -> Result<()> {
 
 /// The pre-push hook. Git gives it a line per ref pushed. It checks what
 /// would land on a remote branch by the remote ref, as the local side may
-/// be `HEAD` or a SHA, and lets tags and deletions, whose local SHA is all
-/// zeros, through. It finds the records as [`passed`] does, from whichever
+/// be `HEAD` or a SHA, and lets tags, deletions, whose local SHA is all
+/// zeros, and `expected-failures`, whose tests fail on purpose, through.
+/// It finds the records as [`passed`] does, from whichever
 /// worktree is pushing. [`write_hook`] knows it by its second line.
 const HOOK: &str = r#"#!/bin/sh
 # Written by `cargo xtask hooks`.
@@ -193,6 +194,7 @@ passed="$(git rev-parse --path-format=absolute --git-common-dir)/xtask-commits" 
 status=0
 while read -r local_ref local_sha remote_ref remote_sha; do
     case $remote_ref in
+    refs/heads/expected-failures) continue ;;
     refs/heads/*) ;;
     *) continue ;;
     esac
@@ -510,6 +512,8 @@ mod tests {
         assert!(!pushes("main"));
         assert!(!pushes("HEAD:main"));
         assert!(!pushes(&format!("{tip}:refs/heads/main")));
+        assert!(pushes("HEAD:expected-failures"));
+        assert!(!pushes("HEAD:expected-failures-2"));
         run(&repo, &["tag", "v1"]);
         assert!(pushes("refs/tags/v1"));
         let records = passed(&repo).unwrap();
