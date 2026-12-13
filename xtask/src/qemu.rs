@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use ovmf_prebuilt::{FileType, Prebuilt, Source};
-use thisos_hal::{ECHO_MARKER, PANIC_TEST_FILE, TestEnd};
+use thisos_hal::{ECHO_MARKER, HOLD_CPU_FILE, PANIC_TEST_FILE, TestEnd};
 use thisos_report as report;
 
 use crate::build::{self, Arch, Kernel};
@@ -63,13 +63,30 @@ pub fn run(arch: Arch, release: bool, gdb: bool, cpus: u32) -> Result<()> {
 /// loader's ramdisk, as cargo's runner, and fails unless the kernel reports
 /// success before the timeout. A kernel test runs one panic-expecting test
 /// per boot, so while the kernel reports another to run, this boots it
-/// again with a copy of the ramdisk that names the next. On x86_64, COM2
-/// is connected to a peer that echoes every byte after [`ECHO_MARKER`].
-/// `tcg` uses TCG even where KVM is usable.
+/// again with a copy of the ramdisk that names the next. On x86_64 with
+/// three or more CPUs, it then boots once more with [`HOLD_CPU_FILE`] in
+/// the ramdisk. On x86_64, COM2 is connected to a peer that echoes every
+/// byte after [`ECHO_MARKER`]. `tcg` uses TCG even where KVM is usable.
 pub fn test(arch: Arch, ramdisk: Option<&Path>, cpus: u32, tcg: bool, elf: &Path) -> Result<()> {
     boot_all(elf, |panic_test| {
-        boot_test(arch, ramdisk, cpus, tcg, elf, panic_test)
-    })
+        let number = panic_test.to_string();
+        let file = (panic_test > 0).then_some((PANIC_TEST_FILE, number.as_bytes()));
+        boot_test(arch, ramdisk, cpus, tcg, elf, file)
+    })?;
+    // With one AP, none starts after the held one.
+    if arch == Arch::X86_64 && cpus >= 3 {
+        eprintln!(
+            "booting {} again with its first AP held back",
+            elf.display()
+        );
+        let more = boot_test(arch, ramdisk, cpus, tcg, elf, Some((HOLD_CPU_FILE, b"")))?;
+        ensure!(
+            !more,
+            "{} asked for a panic test on the boot that held an AP back",
+            elf.display()
+        );
+    }
+    Ok(())
 }
 
 /// Calls `boot` for panic-expecting test 0, 1 and so on while it returns
@@ -93,34 +110,30 @@ fn boot_all(elf: &Path, mut boot: impl FnMut(u32) -> Result<bool>) -> Result<()>
     )
 }
 
-/// Boots a kernel test ELF to run panic-expecting test `panic_test`, and
-/// returns whether the kernel reports another to run.
+/// Boots a kernel test ELF with `file`, a name and its bytes, added to a
+/// copy of the ramdisk, and returns whether the kernel reports another
+/// panic-expecting test to run.
 fn boot_test(
     arch: Arch,
     ramdisk: Option<&Path>,
     cpus: u32,
     tcg: bool,
     elf: &Path,
-    panic_test: u32,
+    file: Option<(&str, &[u8])>,
 ) -> Result<bool> {
-    let ramdisk = match (ramdisk, panic_test) {
-        (ramdisk, 0) => ramdisk.map(Path::to_path_buf),
-        (Some(ramdisk), _) => {
+    let ramdisk = match (ramdisk, file) {
+        (ramdisk, None) => ramdisk.map(Path::to_path_buf),
+        (Some(ramdisk), Some((name, bytes))) => {
             let archive =
                 fs::read(ramdisk).with_context(|| format!("reading {}", ramdisk.display()))?;
             let copy = with_extension(elf, "ramdisk.tar");
             let out =
                 fs::File::create(&copy).with_context(|| format!("creating {}", copy.display()))?;
-            ramdisk::with_file(
-                &archive,
-                PANIC_TEST_FILE,
-                panic_test.to_string().as_bytes(),
-                out,
-            )?;
+            ramdisk::with_file(&archive, name, bytes, out)?;
             Some(copy)
         }
-        (None, _) => bail!(
-            "{} has another panic test to run, but {} images carry no ramdisk to name it in",
+        (None, Some((name, _))) => bail!(
+            "{} needs the ramdisk file {name}, but {} images carry no ramdisk",
             elf.display(),
             arch.name()
         ),

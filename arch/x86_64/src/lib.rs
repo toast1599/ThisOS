@@ -61,6 +61,7 @@ pub use context::Context;
 pub use framebuffer::FramebufferPixels;
 pub use memory::MemoryMap;
 pub use paging::KernelPageTables;
+pub use smp::hold_first_ap;
 pub use trap::TrapFrame;
 
 /// The x86_64 architecture, as the kernel sees it through `thisos-hal`.

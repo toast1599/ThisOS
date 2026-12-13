@@ -7,9 +7,10 @@
 //! entry, still with interrupts off.
 
 use core::arch::global_asm;
+use core::hint::spin_loop;
 use core::mem::offset_of;
 use core::ptr;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use bootloader_api::info::{MemoryRegion, MemoryRegionKind};
 use thisos_acpi::State;
@@ -39,6 +40,11 @@ const INDEX_SHIFT: u32 = 40;
 /// A slot's value once the boot CPU stopped waiting for its AP, which
 /// [`CHECKED_IN`] never is.
 const TIMED_OUT: u64 = 1;
+/// A slot's value while its AP sets itself up, once it claimed its start.
+const CLAIMED: u64 = 2;
+/// A slot's value while the boot CPU waits for an AP to claim start
+/// number n is `WAITING | n`, which no other value is.
+const WAITING: u64 = 1 << 63;
 
 // The trampoline's GDT: flat 32-bit code and data, and 64-bit code.
 const CODE32: u16 = 0x08;
@@ -71,6 +77,8 @@ struct Data {
     high: u64,
     /// The AP's slot.
     index: u64,
+    /// The start's number, which the AP claims its slot with.
+    start: u64,
 }
 
 const _: () = assert!(DATA + size_of::<Data>() <= 4096);
@@ -156,6 +164,7 @@ global_asm!(
     "mov rsp, [rsi + {data} + {stack}]",
     "mov rdi, [rsi + {data} + {index}]",
     "mov rax, [rsi + {data} + {kernel_cr3}]",
+    "mov rsi, [rsi + {data} + {start}]",
     "mov cr3, rax",
     "xor ebp, ebp",
     "call {main}",
@@ -165,6 +174,7 @@ global_asm!(
     stack = const offset_of!(Data, stack),
     index = const offset_of!(Data, index),
     kernel_cr3 = const offset_of!(Data, kernel_cr3),
+    start = const offset_of!(Data, start),
     main = sym ap_main,
 );
 
@@ -176,10 +186,13 @@ unsafe extern "C" {
     static thisos_ap_high: u8;
 }
 
-/// Each AP's slot, by its index among the running CPUs: 0 until it checks
-/// in, then [`CHECKED_IN`] with its APIC ID, or [`TIMED_OUT`] if the boot
-/// CPU gave up first. Whichever moves it from 0 decides whether the AP
-/// runs, so a late AP never counts itself after the boot CPU gave up.
+/// Each AP's slot, by its index among the running CPUs: [`WAITING`] with
+/// the start's number until the AP claims it, then [`CLAIMED`] until it
+/// checks in, then [`CHECKED_IN`] with its APIC ID, or [`TIMED_OUT`] if
+/// the boot CPU gave up first. Each step is a compare-exchange, so a late
+/// AP never counts itself after the boot CPU gave up, and an AP that never
+/// claimed its start touched nothing of its index's, which the next AP can
+/// then have.
 static SLOTS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// How many CPUs have checked in, the boot CPU included. Each AP counts
@@ -192,6 +205,17 @@ static APIC_IDS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS]
 
 /// What each AP calls once it checks in.
 static ENTRY: Once<fn() -> !> = Once::new();
+
+/// Whether the next AP to start waits before it claims its start until
+/// the boot CPU gives up on it; see [`hold_first_ap`].
+static HOLD: AtomicBool = AtomicBool::new(false);
+
+/// For a test: the first AP that [`start`] starts waits until the boot
+/// CPU gives up on it before it claims its start, as an AP that comes up
+/// late does.
+pub fn hold_first_ap() {
+    HOLD.store(true, Ordering::Relaxed);
+}
 
 /// An AP's stacks: the one it runs on and its IST stacks.
 type ApStacks = (paging::Stack, [paging::Stack; 4]);
@@ -255,7 +279,7 @@ pub fn start(
     let Ok(vector) = u8::try_from(page >> 12) else {
         unreachable!("the trampoline is below 1 MiB");
     };
-    let data = |stack: u64, index: usize| Data {
+    let data = |stack: u64, index: usize, start: u64| Data {
         gdt: GDT,
         gdtr: (to_u64(size_of_val(&GDT)) - 1) | (page + to_u64(DATA + offset_of!(Data, gdt))) << 16,
         far32: (page + offset(&raw const thisos_ap_32)) | u64::from(CODE32) << 32,
@@ -265,6 +289,7 @@ pub fn start(
         stack,
         high: VirtAddr::from_ptr(&raw const thisos_ap_high).as_u64(),
         index: to_u64(index),
+        start,
     };
     ENTRY.init(entry);
     report(CpuStart::Starting {
@@ -273,7 +298,8 @@ pub fn start(
     });
     let mut stacks = [const { None }; MAX_CPUS];
     let mut running = 1;
-    for cpu in aps() {
+    for (n, cpu) in aps().enumerate() {
+        let start = to_u64(n);
         let ap_stack = stack(STACK_SIZE);
         let ist = [(); 4].map(|()| stack(trap::IST_STACK_SIZE));
         // The AP takes traps from ring 3 on the stack it runs on until the
@@ -283,21 +309,22 @@ pub fn start(
             ist.each_ref().map(|s| s.range().end),
             ap_stack.range(),
         );
-        SLOTS[running].store(0, Ordering::Relaxed);
+        SLOTS[running].store(WAITING | start, Ordering::Release);
         // Before the startup IPI, which apic::send fences after it, so a
         // CPU that learns of the AP from the AP itself finds its ID.
         APIC_IDS[running].store(cpu.apic_id, Ordering::Relaxed);
-        write_data(page, data(ap_stack.range().end, running));
+        write_data(page, data(ap_stack.range().end, running, start));
         let started = tsc::read();
-        let slot = signal(cpu.apic_id, vector, hz, &SLOTS[running]);
+        let slot = match signal(cpu.apic_id, vector, hz, &SLOTS[running], start) {
+            Started::Up(slot) => slot,
+            failed => {
+                if stop(cpu.apic_id, &failed, listed - n - 1, report) {
+                    continue;
+                }
+                break;
+            }
+        };
         let micros = tsc::read().wrapping_sub(started) * 1_000_000 / hz;
-        if slot == 0 {
-            // Back to waiting for a startup IPI, so that it can't run the
-            // trampoline with the next AP's data.
-            apic::send_init(cpu.apic_id);
-            report(CpuStart::Silent { id: cpu.apic_id });
-            continue;
-        }
         // The AP counts itself too, but maybe not yet, and the count is to
         // include it once this returns.
         RUNNING.fetch_max(running + 1, Ordering::SeqCst);
@@ -321,29 +348,74 @@ pub fn start(
     running
 }
 
+/// How an AP's start ended.
+enum Started {
+    /// It checked in, with this slot value.
+    Up(u64),
+    /// It never claimed its start, so it touched nothing of its index's.
+    Silent,
+    /// It claimed its start but didn't check in.
+    Stuck,
+}
+
 /// Sends the AP with APIC ID `id` INIT and startup IPIs for the
 /// trampoline at page `vector`, with the SDM's waits timed on a TSC that
-/// counts at `hz`, and returns `slot` once the AP checks in there, or 0
-/// once the timeout passes and the slot is marked [`TIMED_OUT`] before the
-/// AP checks in.
-fn signal(id: u32, vector: u8, hz: u64, slot: &AtomicU64) -> u64 {
-    let checked_in = || slot.load(Ordering::Acquire);
+/// counts at `hz`, and waits for it to claim start number `start` at
+/// `slot`, then to check in there, up to the timeout for each.
+fn signal(id: u32, vector: u8, hz: u64, slot: &AtomicU64, start: u64) -> Started {
+    let claimed = || slot.load(Ordering::Acquire) != WAITING | start;
+    let timeout = u64::from(TIMEOUT_MS) * 1000;
     apic::send_init(id);
     wait(hz, INIT_WAIT_US, || false);
     apic::send_startup(id, vector);
-    wait(hz, STARTUP_WAIT_US, || checked_in() != 0);
-    if checked_in() == 0 {
+    wait(hz, STARTUP_WAIT_US, claimed);
+    if !claimed() {
         apic::send_startup(id, vector);
     }
-    wait(hz, u64::from(TIMEOUT_MS) * 1000, || checked_in() != 0);
-    give_up(slot)
+    wait(hz, timeout, claimed);
+    if give_up(slot, WAITING | start).is_ok() {
+        return Started::Silent;
+    }
+    wait(hz, timeout, || slot.load(Ordering::Acquire) != CLAIMED);
+    match give_up(slot, CLAIMED) {
+        Ok(()) => Started::Stuck,
+        Err(value) => Started::Up(value),
+    }
 }
 
-/// Marks `slot` [`TIMED_OUT`] unless its AP checked in first. Returns 0 if
-/// it did, or what the AP checked in with.
-fn give_up(slot: &AtomicU64) -> u64 {
-    slot.compare_exchange(0, TIMED_OUT, Ordering::Acquire, Ordering::Acquire)
-        .map_or_else(|late| late, |_| 0)
+/// Sends INIT to the AP with APIC ID `id`, whose start ended as `failed`,
+/// and reports it. Returns whether the next of the `left` APs after it may
+/// start.
+fn stop(id: u32, failed: &Started, left: usize, report: &mut dyn FnMut(CpuStart)) -> bool {
+    // Back to waiting for a startup IPI, so that it can't run the
+    // trampoline with the next AP's data.
+    apic::send_init(id);
+    if matches!(failed, Started::Stuck) {
+        // Its block may be half set up, so no AP can have its index.
+        report(CpuStart::Stuck { id, left });
+        return false;
+    }
+    report(CpuStart::Silent { id });
+    true
+}
+
+/// Marks `slot` [`TIMED_OUT`] if it still holds `from`, so that its AP
+/// gets no further. Returns what it holds otherwise.
+fn give_up(slot: &AtomicU64, from: u64) -> Result<(), u64> {
+    slot.compare_exchange(from, TIMED_OUT, Ordering::Acquire, Ordering::Acquire)
+        .map(|_| ())
+}
+
+/// Claims start number `start` at `slot` unless the boot CPU gave up on it
+/// or moved on to another start. Returns whether it did.
+fn claim(slot: &AtomicU64, start: u64) -> bool {
+    slot.compare_exchange(
+        WAITING | start,
+        CLAIMED,
+        Ordering::Acquire,
+        Ordering::Relaxed,
+    )
+    .is_ok()
 }
 
 /// Checks an AP in at `slot` with `value` unless the boot CPU gave up on
@@ -351,7 +423,7 @@ fn give_up(slot: &AtomicU64) -> u64 {
 /// whether it did.
 fn check_in(slot: &AtomicU64, value: u64, running: &AtomicUsize, index: usize) -> bool {
     if slot
-        .compare_exchange(0, value, Ordering::Release, Ordering::Relaxed)
+        .compare_exchange(CLAIMED, value, Ordering::Release, Ordering::Relaxed)
         .is_err()
     {
         return false;
@@ -363,14 +435,28 @@ fn check_in(slot: &AtomicU64, value: u64, running: &AtomicUsize, index: usize) -
 }
 
 /// The AP's code once it runs in the kernel's upper half and on its own
-/// stack, with interrupts off, on the kernel's tables: it sets up its own
-/// state as CPU `index`, starts its timer, checks in with the index it
-/// reads back through GS and its APIC ID, and calls the kernel's entry.
-extern "sysv64" fn ap_main(index: usize) -> ! {
-    // SAFETY: start passes each AP an index of its own and prepared its
-    // block, interrupts are off, and nothing on this AP has used the segment
-    // registers or descriptor tables since the trampoline, whose GDT the
-    // kernel's tables no longer map. The boot CPU ran init_cpu long ago.
+/// stack, with interrupts off, on the kernel's tables: it claims start
+/// number `start`, sets up its own state as CPU `index`, starts its timer,
+/// checks in with the index it reads back through GS and its APIC ID, and
+/// calls the kernel's entry.
+extern "sysv64" fn ap_main(index: usize, start: u64) -> ! {
+    if HOLD.swap(false, Ordering::Relaxed) {
+        // Until the boot CPU gives up, so that the claim below fails.
+        while SLOTS[index].load(Ordering::Acquire) == WAITING | start {
+            spin_loop();
+        }
+    }
+    // Before anything here touches the index's block: the boot CPU gives
+    // an index whose start nobody claimed to the next AP.
+    if !claim(&SLOTS[index], start) {
+        X86_64::halt();
+    }
+    // SAFETY: This AP claimed its index's start, and start gives an index
+    // to another AP only if nobody claimed it, so the block, which start
+    // prepared, is this AP's alone. Interrupts are off, and nothing on this
+    // AP has used the segment registers or descriptor tables since the
+    // trampoline, whose GDT the kernel's tables no longer map. The boot CPU
+    // ran init_cpu long ago.
     unsafe {
         percpu::init_cpu(index);
     }
@@ -386,8 +472,8 @@ extern "sysv64" fn ap_main(index: usize) -> ! {
         &RUNNING,
         index,
     ) {
-        // The boot CPU gave up on this AP and sends it INIT, and may have
-        // given its index to the next one.
+        // The boot CPU gave up on this AP and sends it INIT, and starts no
+        // more APs.
         X86_64::halt();
     }
     // Shootdowns skipped this CPU until now, though it has used the
@@ -508,9 +594,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_ap_after_the_timeout_doesnt_check_in_or_count() {
-        let (slot, running) = (AtomicU64::new(0), AtomicUsize::new(1));
-        assert_eq!(give_up(&slot), 0);
+    fn an_ap_after_the_timeout_doesnt_claim_or_count() {
+        let (slot, running) = (AtomicU64::new(WAITING | 5), AtomicUsize::new(1));
+        assert_eq!(give_up(&slot, WAITING | 5), Ok(()));
+        assert!(!claim(&slot, 5));
         assert!(!check_in(&slot, CHECKED_IN | 7, &running, 3));
         assert_eq!(slot.load(Ordering::Relaxed), TIMED_OUT);
         assert_eq!(running.load(Ordering::Relaxed), 1);
@@ -518,9 +605,29 @@ mod tests {
 
     #[test]
     fn an_ap_before_the_timeout_counts_as_up() {
-        let (slot, running) = (AtomicU64::new(0), AtomicUsize::new(1));
+        let (slot, running) = (AtomicU64::new(WAITING | 5), AtomicUsize::new(1));
+        assert!(claim(&slot, 5));
+        assert_eq!(give_up(&slot, WAITING | 5), Err(CLAIMED));
         assert!(check_in(&slot, CHECKED_IN | 7, &running, 3));
         assert_eq!(running.load(Ordering::Relaxed), 4);
-        assert_eq!(give_up(&slot), CHECKED_IN | 7);
+        assert_eq!(give_up(&slot, CLAIMED), Err(CHECKED_IN | 7));
+    }
+
+    #[test]
+    fn a_late_ap_cant_claim_the_next_start_at_its_index() {
+        let slot = AtomicU64::new(WAITING | 5);
+        assert_eq!(give_up(&slot, WAITING | 5), Ok(()));
+        slot.store(WAITING | 6, Ordering::Relaxed);
+        assert!(!claim(&slot, 5));
+        assert!(claim(&slot, 6));
+    }
+
+    #[test]
+    fn an_ap_stuck_after_its_claim_doesnt_count() {
+        let (slot, running) = (AtomicU64::new(WAITING | 5), AtomicUsize::new(1));
+        assert!(claim(&slot, 5));
+        assert_eq!(give_up(&slot, CLAIMED), Ok(()));
+        assert!(!check_in(&slot, CHECKED_IN | 7, &running, 3));
+        assert_eq!(running.load(Ordering::Relaxed), 1);
     }
 }

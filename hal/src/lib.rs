@@ -212,6 +212,12 @@ pub enum Probe {
 /// it reads [`TestEnd::status`], so that the two can't drift apart.
 pub const PANIC_TEST_FILE: &str = "panic-test";
 
+/// The ramdisk file that has an x86_64 QEMU test boot hold its first AP
+/// back until the boot CPU gives up on it, as on an AP that comes up late,
+/// and run only the kernel's tests of starting CPUs. xtask adds it to one
+/// boot more on three or more CPUs, and reads its name from here.
+pub const HOLD_CPU_FILE: &str = "hold-cpu";
+
 /// The line a QEMU test writes to COM2 before the bytes it wants echoed.
 /// xtask's peer on COM2 discards everything before it, because the
 /// firmware draws its console on COM2 too and would read its own output,
@@ -841,6 +847,15 @@ pub enum CpuStart {
     Silent {
         /// Its ID.
         id: u32,
+    },
+    /// The CPU began setting itself up but didn't check in, and was
+    /// stopped. What it set up may be half done, so the `left` CPUs listed
+    /// after it don't start.
+    Stuck {
+        /// Its ID.
+        id: u32,
+        /// How many listed CPUs that leaves off.
+        left: usize,
     },
 }
 

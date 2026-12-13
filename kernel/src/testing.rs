@@ -29,6 +29,8 @@ struct Run {
     /// Whether this boot runs that test alone, as every boot but the first
     /// does.
     alone: bool,
+    /// Whether this boot held an AP back, and so runs only `cpu`'s tests.
+    held: bool,
     /// The tick the running test started at.
     started: u64,
 }
@@ -132,12 +134,14 @@ impl<T: Fn() + Sync> Test for T {
 
 /// Runs the tests in order, then reports success. Of the tests that expect
 /// a panic it runs one, last: the one [`PANIC_TEST_FILE`] names, or the
-/// first, and for any but the first it runs no other test. A failing test
-/// panics, and the panic handler calls [`panicked`].
+/// first, and for any but the first it runs no other test. A boot that held
+/// an AP back runs only `cpu`'s tests, and none that expects a panic. A
+/// failing test panics, and the panic handler calls [`panicked`].
 pub fn run(tests: &'static [&'static dyn Test]) -> ! {
+    let held = cpu::held();
     let selected = panic_test();
     let last = (0..tests.len())
-        .filter(|&i| expects_panic(tests, i))
+        .filter(|&i| !held && expects_panic(tests, i))
         .nth(selected);
     assert!(
         selected == 0 || last.is_some(),
@@ -145,7 +149,7 @@ pub fn run(tests: &'static [&'static dyn Test]) -> ! {
     );
     let alone = selected > 0;
     let order = (0..tests.len())
-        .filter(|&i| !alone && !expects_panic(tests, i))
+        .filter(|&i| !alone && !expects_panic(tests, i) && (!held || of_cpu(tests, i)))
         .chain(last);
     for (current, test) in order.filter_map(|i| Some((i, *tests.get(i)?))) {
         *RUN.lock() = Some(Run {
@@ -153,6 +157,7 @@ pub fn run(tests: &'static [&'static dyn Test]) -> ! {
             current,
             last,
             alone,
+            held,
             started: timer::ticks(),
         });
         log::info!("test {}", test.name());
@@ -174,6 +179,7 @@ pub fn run(tests: &'static [&'static dyn Test]) -> ! {
         current: tests.len(),
         last,
         alone,
+        held,
         started: timer::ticks(),
     });
     log::info!("{} tests passed", tests.len());
@@ -197,6 +203,13 @@ fn expects_panic(tests: &[&dyn Test], i: usize) -> bool {
     tests
         .get(i)
         .is_some_and(|test| test.expected_panic().is_some())
+}
+
+/// Whether test `i` is one of `cpu`'s.
+fn of_cpu(tests: &[&dyn Test], i: usize) -> bool {
+    tests
+        .get(i)
+        .is_some_and(|test| test.name().starts_with(cpu::TESTS))
 }
 
 /// Names the failed test after its panic report, then reports failure.
@@ -503,7 +516,10 @@ impl Run {
     fn place(&self, i: usize) -> Option<usize> {
         if Some(i) == self.last {
             Some(self.tests.len())
-        } else if self.alone || expects_panic(self.tests, i) {
+        } else if self.alone
+            || expects_panic(self.tests, i)
+            || (self.held && !of_cpu(self.tests, i))
+        {
             None
         } else {
             Some(i)
@@ -601,6 +617,7 @@ mod tests {
             current,
             last: Some(3),
             alone: false,
+            held: false,
             started: 0,
         };
         let second = TESTS[1].name();

@@ -1,6 +1,8 @@
 //! Which CPU the kernel runs on, and what each CPU is doing, for the log
 //! and the status cells.
 
+#[cfg(test)]
+use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use thisos_hal::{CpuStart, Platform};
@@ -87,11 +89,43 @@ static LISTED: AtomicUsize = AtomicUsize::new(0);
 /// The CPUs that read back an index other than the one they were given.
 #[cfg(test)]
 static MISNUMBERED: AtomicUsize = AtomicUsize::new(0);
+/// The CPUs that didn't check in, so were stopped.
+#[cfg(test)]
+static SILENT: AtomicUsize = AtomicUsize::new(0);
+/// Whether this boot held its first AP back; see [`hold`].
+#[cfg(test)]
+static HELD: AtomicBool = AtomicBool::new(false);
+
+/// The path that starts the names of this module's tests, the only ones a
+/// boot that held an AP back runs.
+#[cfg(test)]
+pub const TESTS: &str = concat!(module_path!(), "::tests::");
+
+/// Whether this boot held its first AP back until the boot CPU gave up on
+/// it.
+#[cfg(test)]
+pub fn held() -> bool {
+    HELD.load(Ordering::Relaxed)
+}
+
+/// Has the first AP wait until the boot CPU gives up on it, as one that
+/// comes up late, on an x86_64 boot whose ramdisk has
+/// [`thisos_hal::HOLD_CPU_FILE`].
+#[cfg(test)]
+fn hold() {
+    #[cfg(target_arch = "x86_64")]
+    if crate::user::find_in_ramdisk(thisos_hal::HOLD_CPU_FILE).is_some() {
+        thisos_arch_x86_64::hold_first_ap();
+        HELD.store(true, Ordering::Relaxed);
+    }
+}
 
 /// Starts the other CPUs, which run threads from then on, and logs each
 /// step as it happens. `kernel::init` calls this once, after the timer and
 /// the logger's drainer.
 pub fn start() {
+    #[cfg(test)]
+    hold();
     let mut listed = 0;
     let running = Arch::start_cpus(
         &mut |size| {
@@ -131,6 +165,13 @@ pub fn start() {
             }
             CpuStart::Silent { id } => {
                 log::warn!("cpu: id {id} didn't check in, so it was stopped");
+                #[cfg(test)]
+                SILENT.fetch_add(1, Ordering::Relaxed);
+            }
+            CpuStart::Stuck { id, left } => {
+                log::warn!(
+                    "cpu: id {id} stopped while setting itself up, so the {left} CPUs after it don't start"
+                );
             }
         },
         thread::run_ap,
@@ -153,8 +194,22 @@ mod tests {
 
     #[test_case]
     fn every_listed_cpu_started() {
+        if held() {
+            log::info!("this boot held a CPU back, so the next test counts");
+            return;
+        }
         let listed = LISTED.load(Ordering::Relaxed);
         assert_eq!(count(), listed + 1);
+    }
+
+    #[test_case]
+    fn the_cpus_after_a_late_one_start() {
+        if !held() {
+            log::info!("this boot held no CPU back, so there is nothing to check");
+            return;
+        }
+        assert_eq!(SILENT.load(Ordering::Relaxed), 1);
+        assert_eq!(count(), LISTED.load(Ordering::Relaxed));
     }
 
     #[test_case]
