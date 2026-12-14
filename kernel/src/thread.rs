@@ -322,6 +322,18 @@ pub fn spawn_on(cpu: usize, run: impl FnOnce() + Send + 'static) {
     spawn_in(cpu, None, None, run);
 }
 
+/// [`spawn_on`], in `space` and as a thread of `process`, for a test that
+/// makes syscalls from the kernel.
+#[cfg(test)]
+pub fn spawn_in_process(
+    cpu: usize,
+    space: Arc<paging::Space>,
+    process: Arc<Process>,
+    run: impl FnOnce() + Send + 'static,
+) {
+    spawn_in(cpu, Some(space), Some(process), run);
+}
+
 /// Starts a kernel thread on CPU `cpu` that runs `run` in `space` and
 /// `process`, which only tests give. Panics if kernel space or the frames
 /// run out.

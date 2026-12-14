@@ -1,7 +1,8 @@
 //! What an address space's mappings and a memory object's uses keep track
 //! of: [`Regions`] maps address ranges that never overlap to whatever each
 //! mapping holds, and [`Uses`] counts an object's writable and executable
-//! mappings, so that no object is mapped both ways at once.
+//! mappings and the writes into it, so that no object is writable and
+//! executable at once.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -86,32 +87,51 @@ impl<T> Default for Regions<T> {
     }
 }
 
-/// An object's writable and executable mappings, by count.
+/// An object's writable and executable mappings, and the writes into it
+/// from outside its mappings, by count.
 #[derive(Debug, Default)]
 pub struct Uses {
     writable: usize,
     executable: usize,
+    writes: usize,
 }
 
 impl Uses {
     /// Counts a new mapping with `protection`. Fails with
     /// [`Error::Conflict`], counting nothing, if it is writable while an
-    /// executable mapping exists, or the reverse.
+    /// executable mapping exists, or executable while a writable mapping
+    /// or a write exists.
     pub fn add(&mut self, protection: Protection) -> Result<(), Error> {
         match protection {
             Protection::ReadOnly => {}
             Protection::ReadWrite if self.executable > 0 => return Err(Error::Conflict),
             Protection::ReadWrite => self.writable += 1,
-            Protection::ReadExecute if self.writable > 0 => return Err(Error::Conflict),
+            Protection::ReadExecute if self.writable > 0 || self.writes > 0 => {
+                return Err(Error::Conflict);
+            }
             Protection::ReadExecute => self.executable += 1,
         }
         Ok(())
     }
 
-    /// Whether a mapping is executable, so that writing the object's bytes
-    /// from outside would get around W^X as a writable mapping would.
-    pub fn executable(&self) -> bool {
-        self.executable > 0
+    /// Counts a write into the object from outside its mappings, which
+    /// would get around W^X as a writable mapping would, until
+    /// [`Uses::end_write`]. Fails with [`Error::Conflict`], counting
+    /// nothing, while an executable mapping exists.
+    pub fn start_write(&mut self) -> Result<(), Error> {
+        if self.executable > 0 {
+            return Err(Error::Conflict);
+        }
+        self.writes += 1;
+        Ok(())
+    }
+
+    /// Stops counting a write that [`Uses::start_write`] counted.
+    pub fn end_write(&mut self) {
+        let Some(less) = self.writes.checked_sub(1) else {
+            panic!("ending a write that wasn't started");
+        };
+        self.writes = less;
     }
 
     /// Stops counting a mapping that [`Uses::add`] counted with
@@ -195,13 +215,24 @@ mod tests {
         uses.remove(Protection::ReadWrite);
         assert_eq!(uses.add(Protection::ReadExecute), Err(Error::Conflict));
         uses.remove(Protection::ReadWrite);
-        assert!(!uses.executable());
         uses.add(Protection::ReadExecute).unwrap();
-        assert!(uses.executable());
         assert_eq!(uses.add(Protection::ReadWrite), Err(Error::Conflict));
+        assert_eq!(uses.start_write(), Err(Error::Conflict));
         uses.add(Protection::ReadOnly).unwrap();
         uses.remove(Protection::ReadExecute);
-        assert!(!uses.executable());
         uses.add(Protection::ReadWrite).unwrap();
+    }
+
+    #[test]
+    fn an_object_being_written_is_never_mapped_executable() {
+        let mut uses = Uses::default();
+        uses.start_write().unwrap();
+        uses.start_write().unwrap();
+        assert_eq!(uses.add(Protection::ReadExecute), Err(Error::Conflict));
+        uses.end_write();
+        assert_eq!(uses.add(Protection::ReadExecute), Err(Error::Conflict));
+        uses.end_write();
+        uses.add(Protection::ReadExecute).unwrap();
+        assert_eq!(uses.start_write(), Err(Error::Conflict));
     }
 }

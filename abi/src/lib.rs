@@ -118,7 +118,9 @@ numbered! {
         /// must have those rights. The length and offset are multiples of
         /// 4096, and so is the address. The mapping holds the object until it
         /// is unmapped, closing the handle or not. No object is mapped writable
-        /// and executable at once. Fails with [`Error::BadHandle`],
+        /// and executable at once, nor executable while a
+        /// [`Syscall::MemoryWrite`] into it runs. Fails with
+        /// [`Error::BadHandle`],
         /// [`Error::WrongType`], [`Error::BadRights`],
         /// [`Error::AccessDenied`], with [`Error::BadAddress`] for an offset or
         /// address not a multiple of 4096 or a range outside user space, with

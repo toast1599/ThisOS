@@ -339,15 +339,15 @@ pub fn trap(trap: Trap, frame: &mut <Arch as Platform>::TrapFrame) {
     }
 }
 
-/// The big kernel lock, which every syscall holds through its body, one
-/// syscall at a time across CPUs, over whatever the object locks don't
-/// cover. A tick that preempts the holder doesn't release it, since the
-/// holder may hold object locks that another CPU's holder of the big lock
-/// would spin for.
+/// The big kernel lock, which every syscall holds through its body, but
+/// while it parks or copies a memory object's bytes, one syscall at a time
+/// across CPUs, over whatever the object locks don't cover. A tick that
+/// preempts the holder doesn't release it, since the holder may hold object
+/// locks that another CPU's holder of the big lock would spin for.
 static BIG: Lock<()> = Lock::new(Rank::BIG, ());
 
 /// The big lock as a syscall holds it, which [`Big::unlocked`] gives up
-/// while the syscall parks.
+/// while the syscall parks or copies.
 pub struct Big(Option<thisos_locks::Guard<'static, (), Arch>>);
 
 impl Big {
@@ -362,8 +362,8 @@ impl Big {
         Self(None)
     }
 
-    /// Runs `f`, which parks, without the lock, and takes it again after if
-    /// it was held.
+    /// Runs `f`, which parks or runs long, without the lock, and takes it
+    /// again after if it was held. `f` must need nothing the lock covers.
     pub fn unlocked<T>(&mut self, f: impl FnOnce() -> T) -> T {
         let held = self.0.take().is_some();
         let value = f();
@@ -419,8 +419,8 @@ fn syscall(number: u64, args: [u64; 6], big: &mut Big) -> Result<u64, Failure> {
             .map_into(|space| map(space, args[1], args[2], args[3], args[4], args[5])),
         Syscall::ProcessStart => process_start(args[0], args[1], args[2], args[3], args[4]),
         Syscall::ProcessEnd => target(args[0], Rights::READ)?.exit_status(),
-        Syscall::MemoryRead => memory_read(args[0], args[1], args[2], args[3]),
-        Syscall::MemoryWrite => memory_write(args[0], args[1], args[2], args[3]),
+        Syscall::MemoryRead => memory_read(args[0], args[1], args[2], args[3], big),
+        Syscall::MemoryWrite => memory_write(args[0], args[1], args[2], args[3], big),
         Syscall::PortRangeCreate => port_range_create(args[0], args[1], args[2], args[3]),
         Syscall::PortRead => port_read(args[0], args[1], args[2]),
         Syscall::PortWrite => port_write(args[0], args[1], args[2], args[3]),
@@ -623,12 +623,21 @@ fn at(addr: u64, done: usize) -> Option<u64> {
 }
 
 /// Copies `len` bytes from `offset` in the memory object `handle_arg` names
-/// to `addr`, as the memory-read syscall does.
-fn memory_read(handle_arg: u64, offset: u64, addr: u64, len: u64) -> Result<u64, Error> {
+/// to `addr`, as the memory-read syscall does, without `big` for the copy,
+/// whose length only the object's size bounds.
+fn memory_read(
+    handle_arg: u64,
+    offset: u64,
+    addr: u64,
+    len: u64,
+    big: &mut Big,
+) -> Result<u64, Error> {
     let (object, offset, len) = memory(handle_arg, Rights::READ, offset, len)?;
     let space = space();
-    let copied = object.read(offset, len, |done, piece| {
-        at(addr, done).is_some_and(|addr| copy_to_user(&space, addr, piece))
+    let copied = big.unlocked(|| {
+        object.read(offset, len, |done, piece| {
+            at(addr, done).is_some_and(|addr| copy_to_user(&space, addr, piece))
+        })
     })?;
     if copied {
         Ok(0)
@@ -638,12 +647,21 @@ fn memory_read(handle_arg: u64, offset: u64, addr: u64, len: u64) -> Result<u64,
 }
 
 /// Copies `len` bytes from `addr` into the memory object `handle_arg` names
-/// from `offset`, as the memory-write syscall does.
-fn memory_write(handle_arg: u64, offset: u64, addr: u64, len: u64) -> Result<u64, Error> {
+/// from `offset`, as the memory-write syscall does, without `big` for the
+/// copy, as [`memory_read`] does.
+fn memory_write(
+    handle_arg: u64,
+    offset: u64,
+    addr: u64,
+    len: u64,
+    big: &mut Big,
+) -> Result<u64, Error> {
     let (object, offset, len) = memory(handle_arg, Rights::WRITE, offset, len)?;
     let space = space();
-    let copied = object.write(offset, len, |done, piece| {
-        at(addr, done).is_some_and(|addr| copy_from_user(&space, addr, piece))
+    let copied = big.unlocked(|| {
+        object.write(offset, len, |done, piece| {
+            at(addr, done).is_some_and(|addr| copy_from_user(&space, addr, piece))
+        })
     })?;
     if copied {
         Ok(0)
@@ -1038,7 +1056,7 @@ mod tests {
     use alloc::vec::Vec;
     use core::ops::Range;
     use core::ptr;
-    use core::sync::atomic::AtomicU64;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use thisos_hal::{Access, Cpu, UserProgram};
 
@@ -1657,6 +1675,80 @@ mod tests {
     fn memory_syscalls_create_map_share_and_unmap() {
         let (end, _) = run(UserProgram::Memory, self_handle);
         assert_eq!(end, End::Exited(0));
+    }
+
+    // A thread of a process on CPU 1 reads a 256 MiB object into its own
+    // mapping of it, while this thread, on CPU 0, takes the big lock again
+    // and again. The longest wait is compared with the copy's time, not a
+    // fixed bound, since KVM, TCG and the laptop copy at different speeds.
+    #[test_case]
+    fn a_long_memory_read_leaves_other_cpus_room_for_syscalls() {
+        const PAGES: usize = 64 * 1024;
+        static DONE: AtomicBool = AtomicBool::new(false);
+        static TOOK: AtomicU64 = AtomicU64::new(0);
+        if !testing::several_cpus() {
+            return;
+        }
+        DONE.store(false, Ordering::Relaxed);
+        let Some(space) = paging::new_space() else {
+            panic!("no free frame for a space");
+        };
+        let space = Arc::new(space);
+        let Ok(process) = Process::new(Arc::clone(&space)) else {
+            panic!("no memory for a process");
+        };
+        let Ok(object) = MemoryObject::new(PAGES) else {
+            panic!("no frames for a {PAGES}-page object");
+        };
+        let object = Arc::new(object);
+        let Ok(handle) = process.insert(
+            Object::Memory(Arc::clone(&object)),
+            Rights::READ | Rights::WRITE,
+        ) else {
+            panic!("a new handle table is full");
+        };
+        let addr = space.user_space().start;
+        let Ok(mapping) = Mapping::new(object, Protection::ReadWrite) else {
+            unreachable!("a new object has no mappings to conflict with");
+        };
+        if let Err(e) = space.map(
+            addr,
+            mapping,
+            0,
+            PAGES,
+            Protection::ReadWrite,
+            &mut frames::alloc,
+        ) {
+            panic!("mapping the object failed: {:?}", e.kind);
+        }
+        let Ok(len) = u64::try_from(PAGES * 4096) else {
+            unreachable!("a usize is 64 bits");
+        };
+        let args = [u64::from(handle), 0, addr, len, 0, 0];
+        thread::spawn_in_process(1, space, process, move || {
+            let started = <Arch as thisos_locks::Platform>::counter();
+            let mut big = Big::lock();
+            let read = syscall(Syscall::MemoryRead.number(), args, &mut big);
+            drop(big);
+            let took = <Arch as thisos_locks::Platform>::counter().wrapping_sub(started);
+            assert!(matches!(read, Ok(0)), "the read failed");
+            TOOK.store(took, Ordering::Relaxed);
+            DONE.store(true, Ordering::Release);
+        });
+        let mut longest = 0;
+        while !DONE.load(Ordering::Acquire) {
+            let started = <Arch as thisos_locks::Platform>::counter();
+            drop(BIG.lock());
+            longest =
+                longest.max(<Arch as thisos_locks::Platform>::counter().wrapping_sub(started));
+        }
+        thread::wait_for_exits();
+        let took = TOOK.load(Ordering::Relaxed);
+        assert!(
+            longest < took / 4,
+            "a syscall waited {longest} counts for the big lock during a \
+             {took}-count read"
+        );
     }
 
     #[test_case]

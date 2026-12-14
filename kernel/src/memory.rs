@@ -81,7 +81,8 @@ impl MemoryObject {
     /// with the pieces before it written. Fails with
     /// [`Error::OutOfRange`] if the bytes run past the object's end, or
     /// [`Error::Conflict`] while the object is mapped executable; no
-    /// executable mapping starts until it is done.
+    /// executable mapping starts until it is done. Holds no lock while it
+    /// copies.
     pub fn write(
         &self,
         offset: usize,
@@ -89,19 +90,19 @@ impl MemoryObject {
         mut fill: impl FnMut(usize, &mut [u8]) -> bool,
     ) -> Result<bool, Error> {
         let pieces = self.pieces(offset, len)?;
-        let uses = self.uses.lock();
-        if uses.executable() {
-            return Err(Error::Conflict);
-        }
+        self.uses.lock().start_write()?;
         let mut buf = [0; 4096];
+        let mut filled = true;
         for (frame, at, done, piece) in pieces {
             let buf = &mut buf[..piece];
             if !fill(done, buf) {
-                return Ok(false);
+                filled = false;
+                break;
             }
             Arch::write_frame(&self.frames[frame], at, buf);
         }
-        Ok(true)
+        self.uses.lock().end_write();
+        Ok(filled)
     }
 
     /// The pieces of the `len` bytes from `offset`, one per frame they
