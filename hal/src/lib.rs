@@ -222,6 +222,14 @@ pub const PANIC_TEST_FILE: &str = "panic-test";
 /// boot more on three or more CPUs, and reads its name from here.
 pub const HOLD_CPU_FILE: &str = "hold-cpu";
 
+/// The ramdisk file that has a QEMU test boot run no test and halt as a
+/// panic outside tests does, after writing [`HALT_MARKER`]. xtask adds it
+/// to one boot more, and reads its name from here.
+pub const HALT_TEST_FILE: &str = "halt-test";
+
+/// What a QEMU test boot writes as it halts for [`HALT_TEST_FILE`].
+pub const HALT_MARKER: &str = "halting for xtask to time";
+
 /// The line a QEMU test writes to COM2 before the bytes it wants echoed.
 /// xtask's peer on COM2 discards everything before it, because the
 /// firmware draws its console on COM2 too and would read its own output,

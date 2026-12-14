@@ -403,6 +403,28 @@ impl Platform for Aarch64 {
     }
 }
 
+/// Writes `text` to QEMU's console through semihosting's `SYS_WRITEC`, a
+/// byte at a time, for a test boot, which has no serial port to write to.
+/// Without `-semihosting-config` the first hlt traps as an undefined
+/// instruction.
+#[cfg(not(test))]
+pub fn write_to_host(text: &str) {
+    const SYS_WRITEC: u64 = 0x03;
+    for byte in text.bytes() {
+        // SAFETY: Under QEMU with semihosting, the call reads the byte at
+        // x1 and writes it out; without it, the hlt traps instead. Either
+        // way it writes no memory.
+        unsafe {
+            asm!(
+                "hlt #0xf000",
+                inout("x0") SYS_WRITEC => _,
+                in("x1") &raw const byte,
+                options(nostack, readonly),
+            );
+        }
+    }
+}
+
 /// Panics for a HAL call that has no aarch64 implementation yet.
 #[cfg(not(test))]
 #[track_caller]

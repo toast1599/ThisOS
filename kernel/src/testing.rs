@@ -9,7 +9,9 @@ use core::fmt::{self, Write};
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use thisos_hal::{Cpu, PANIC_TEST_FILE, Platform, Probe, TestEnd, Trap, TrapFrame};
+use thisos_hal::{
+    Cpu, HALT_MARKER, HALT_TEST_FILE, PANIC_TEST_FILE, Platform, Probe, TestEnd, Trap, TrapFrame,
+};
 use thisos_locks::Rank;
 
 use crate::Lock;
@@ -136,8 +138,12 @@ impl<T: Fn() + Sync> Test for T {
 /// a panic it runs one, last: the one [`PANIC_TEST_FILE`] names, or the
 /// first, and for any but the first it runs no other test. A boot that held
 /// an AP back runs only `cpu`'s tests, and none that expects a panic. A
-/// failing test panics, and the panic handler calls [`panicked`].
+/// failing test panics, and the panic handler calls [`panicked`]. A boot
+/// whose ramdisk has [`HALT_TEST_FILE`] runs no test and halts.
 pub fn run(tests: &'static [&'static dyn Test]) -> ! {
+    if user::find_in_ramdisk(HALT_TEST_FILE).is_some() {
+        halt();
+    }
     let held = cpu::held();
     let selected = panic_test();
     let last = (0..tests.len())
@@ -184,6 +190,20 @@ pub fn run(tests: &'static [&'static dyn Test]) -> ! {
     });
     log::info!("{} tests passed", tests.len());
     finish(true)
+}
+
+/// Ends the boot as a panic outside tests does, stopping the other CPUs
+/// and halting this one, after writing [`HALT_MARKER`] for xtask, which
+/// then times how busy QEMU stays.
+fn halt() -> ! {
+    panic::stop_others();
+    logger::panic(format_args!("{HALT_MARKER}"), &"");
+    // aarch64 has no serial port, so its log never reaches xtask.
+    #[cfg(target_arch = "aarch64")]
+    for text in [HALT_MARKER, "\n"] {
+        thisos_arch_aarch64::write_to_host(text);
+    }
+    Arch::halt()
 }
 
 /// Which test that expects a panic [`PANIC_TEST_FILE`] names, or 0 if the
