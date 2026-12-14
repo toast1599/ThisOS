@@ -88,10 +88,20 @@ pub struct Aarch64;
 impl Cpu for Aarch64 {
     fn halt() -> ! {
         DAIF.write(DAIF::D::Masked + DAIF::A::Masked + DAIF::I::Masked + DAIF::F::Masked);
+        // An interrupt pending at the CPU interface ends wfi even while DAIF
+        // masks it, and the timer's stays pending once its compare value
+        // passes, so wfi would return at once for good. A priority mask of 0
+        // keeps every interrupt from the CPU. Before gic::init turns on the
+        // system registers, writing it is undefined, but nothing can be
+        // pending then.
+        if sysreg::read_icc_sre() & 1 != 0 {
+            // SAFETY: A mask of 0 lets no interrupt through.
+            unsafe { sysreg::write_icc_pmr(0) };
+        }
         // The framebuffer is non-cacheable, so the last pixels may still
         // sit in a write buffer; this drains them to the display.
         barrier::dsb(barrier::SY);
-        // Masked interrupts still end wfi, so go straight back.
+        // wfi may still end for no reason, so go straight back.
         loop {
             wfi();
         }
@@ -400,6 +410,28 @@ impl Platform for Aarch64 {
             }
         }
         Self::halt()
+    }
+}
+
+/// Writes `text` to QEMU's console through semihosting's `SYS_WRITEC`, a
+/// byte at a time, for a test boot, which has no serial port to write to.
+/// Without `-semihosting-config` the first hlt traps as an undefined
+/// instruction.
+#[cfg(not(test))]
+pub fn write_to_host(text: &str) {
+    const SYS_WRITEC: u64 = 0x03;
+    for byte in text.bytes() {
+        // SAFETY: Under QEMU with semihosting, the call reads the byte at
+        // x1 and writes it out; without it, the hlt traps instead. Either
+        // way it writes no memory.
+        unsafe {
+            asm!(
+                "hlt #0xf000",
+                inout("x0") SYS_WRITEC => _,
+                in("x1") &raw const byte,
+                options(nostack, readonly),
+            );
+        }
     }
 }
 
