@@ -678,4 +678,20 @@ mod tests {
         assert_eq!(text(&large, 0), "d");
         assert_doubled(&pixels(&small), &pixels(&large), 16);
     }
+
+    // TODO(audit 06-05): when the console has no more rows than `scale`,
+    // write_large must write the text at normal size on a line of its own,
+    // and draw nothing outside the console.
+    // Memory has no pixels past the console, so a store there panics.
+    #[test]
+    fn writes_large_text_at_normal_size_when_it_doesnt_fit() {
+        for rows in [2, 4] {
+            let mut console = sized_console(rows * 16, PixelFormat::Bgr);
+            console.write_large("PASS", 4);
+            assert!(
+                (0..rows).any(|row| text(&console, row) == "PASS"),
+                "{rows} rows"
+            );
+        }
+    }
 }
