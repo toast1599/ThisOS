@@ -56,6 +56,8 @@ fn panic(info: &PanicInfo) -> ! {
         let mut backtrace = Backtrace::new();
         // Walked once, so both sinks show the same frames.
         backtrace.end = Arch::backtrace(|address| backtrace.frames.push(address));
+        #[cfg(test)]
+        tests::hold_if_asked();
         enter(&backtrace.frames);
         let report = Report(&backtrace);
         match info.location() {
@@ -353,11 +355,11 @@ impl fmt::Display for Backtrace {
 #[cfg(test)]
 mod tests {
     use core::hint::{black_box, spin_loop};
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use thisos_hal::{BacktraceEnd, Cpu, Platform};
 
-    use super::{REPORTER, STOPPED, STOPS};
+    use super::{NOBODY, PANICKED, REPORTER, STOPPED, STOPS};
     use crate::testing::{self, ExpectPanic};
     use crate::{Arch, cpu, thread};
 
@@ -393,6 +395,53 @@ mod tests {
         message: "stopping the other CPUs",
         after: Some(every_other_cpu_stopped),
     };
+
+    /// The CPU whose panic [`hold_if_asked`] holds, or [`NOBODY`].
+    static HOLD: AtomicUsize = AtomicUsize::new(NOBODY);
+    static HELD: AtomicBool = AtomicBool::new(false);
+
+    /// Spins, with interrupts off, if this CPU is the one [`HOLD`] names.
+    /// The panic handler calls it after its walk and before its claim, the
+    /// window in which a stop finds a panic not yet recorded.
+    pub(super) fn hold_if_asked() {
+        if HOLD.load(Ordering::Relaxed) == cpu::id() {
+            HELD.store(true, Ordering::Release);
+            loop {
+                spin_loop();
+            }
+        }
+    }
+
+    // TODO(audit 06-01): mark a CPU as panicking at the panic handler's
+    // first statement, before the walk, and have stopped, stop_others and
+    // Others treat that mark as panicked. A stop that lands while enter's
+    // record(PANICKED) holds WRITING must count as panicked too, and not
+    // leave the state WRITING; that case has no test.
+    // CPU 1's panic is held until CPU 0's stop interrupts it.
+    #[test_case]
+    const A_PANIC_THAT_A_STOP_INTERRUPTS_IS_REPORTED: ExpectPanic = ExpectPanic {
+        name: "thisos_kernel::panic::tests::a_panic_that_a_stop_interrupts_is_reported",
+        run: || {
+            if cpu::count() > 1 {
+                HOLD.store(1, Ordering::Relaxed);
+                thread::spawn_on(1, || panic!("held before its claim"));
+                testing::spin_until("CPU 1 held in its panic", || HELD.load(Ordering::Acquire));
+            }
+            panic!("stopping CPU 1 in its panic")
+        },
+        message: "stopping CPU 1 in its panic",
+        after: Some(cpu_1_panicked),
+    };
+
+    // finish's stop_others fails the run on another CPU's panic, so this
+    // takes CPU 1's as the one the test expects.
+    fn cpu_1_panicked() -> bool {
+        cpu::count() == 1
+            || STOPS[1]
+                .state
+                .compare_exchange(PANICKED, STOPPED, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+    }
 
     fn every_other_cpu_stopped() -> bool {
         let reporter = REPORTER.load(Ordering::Relaxed);
