@@ -652,6 +652,24 @@ mod tests {
         assert!(Madt::new(&t).is_ok());
     }
 
+    // TODO(audit 07-03): Madt must never list x2APIC ID 0xffffffff, the
+    // broadcast ID, as Enabled or OnlineCapable: drop the entry or list it
+    // as Disabled, keeping the table. ioapic.rs's init must also refuse a
+    // boot CPU with APIC ID 255, the broadcast destination of an 8-bit
+    // IOAPIC entry; that has no test.
+    #[test]
+    fn madt_never_offers_the_broadcast_id_to_start() {
+        for flags in [ENABLED, ONLINE_CAPABLE] {
+            let t = madt(&[local_apic(0, 0, ENABLED), local_x2apic(u32::MAX, flags, 1)]);
+            let madt = Madt::new(&t).unwrap();
+            assert!(
+                madt.cpus()
+                    .all(|cpu| cpu.apic_id != u32::MAX || cpu.state == State::Disabled),
+                "flags {flags:#x}"
+            );
+        }
+    }
+
     #[test]
     fn madt_lists_io_apics_and_overrides() {
         let t = madt(&[
