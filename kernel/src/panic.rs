@@ -10,7 +10,7 @@
 use core::fmt;
 use core::hint::spin_loop;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, compiler_fence};
 
 use thisos_hal::{BacktraceEnd, Cpu, Ipi, MAX_FRAMES, Platform, TestEnd, Trap, TrapFrame};
 use thisos_locks::MAX_CPUS;
@@ -36,6 +36,9 @@ const PANICKED: u8 = 3;
 
 struct Stop {
     state: AtomicU8,
+    /// Set first thing in a panic, so that a stop that lands before the
+    /// panic records is recorded as a panic's.
+    panicking: AtomicBool,
     len: AtomicUsize,
     addresses: [AtomicU64; STOP_FRAMES + 1],
 }
@@ -44,6 +47,7 @@ impl Stop {
     const fn new() -> Self {
         Stop {
             state: AtomicU8::new(EMPTY),
+            panicking: AtomicBool::new(false),
             len: AtomicUsize::new(0),
             addresses: [const { AtomicU64::new(0) }; STOP_FRAMES + 1],
         }
@@ -53,9 +57,12 @@ impl Stop {
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     Arch::without_interrupts(|| {
+        mark_panicking();
         let mut backtrace = Backtrace::new();
         // Walked once, so both sinks show the same frames.
         backtrace.end = Arch::backtrace(|address| backtrace.frames.push(address));
+        #[cfg(test)]
+        tests::hold_if_asked();
         enter(&backtrace.frames);
         let report = Report(&backtrace);
         match info.location() {
@@ -83,6 +90,7 @@ pub fn trap(trap: Trap, frame: &<Arch as Platform>::TrapFrame) -> ! {
 /// As [`trap`], with `head` in place of the trap's name.
 pub fn trapped(head: fmt::Arguments, frame: &<Arch as Platform>::TrapFrame) -> ! {
     Arch::without_interrupts(|| {
+        mark_panicking();
         let mut backtrace = Backtrace::new();
         backtrace.end = frame.backtrace(|address| backtrace.frames.push(address));
         enter(&backtrace.frames);
@@ -103,8 +111,16 @@ pub fn stop_others() -> bool {
     match claim() {
         Claim::First | Claim::Again => {
             let me = cpu::id();
-            let panicked = (0..Arch::cpus_running())
-                .any(|other| other != me && STOPS[other].state.load(Ordering::Acquire) == PANICKED);
+            let panicked = (0..Arch::cpus_running()).any(|other| {
+                let stop = &STOPS[other];
+                other != me
+                    && match stop.state.load(Ordering::Acquire) {
+                        PANICKED => true,
+                        STOPPED => false,
+                        // It didn't stop, which Others reports with its mark.
+                        _ => stop.panicking.load(Ordering::Relaxed),
+                    }
+            });
             if panicked {
                 logger::panic(format_args!("another CPU panicked"), &Others);
             }
@@ -136,11 +152,26 @@ pub fn stop_if_reporting() {
 
 /// Records where `frame` stopped and halts, the kernel's handler of
 /// [`Trap::Stop`]. It takes no lock: the CPU may have stopped holding any.
+/// A CPU stopped in its own panic, before the panic recorded, records the
+/// stop as a panic's.
 pub fn stopped(frame: &<Arch as Platform>::TrapFrame) -> ! {
-    record(STOPPED, |push| {
+    let kind = if STOPS[cpu::id()].panicking.load(Ordering::Relaxed) {
+        PANICKED
+    } else {
+        STOPPED
+    };
+    record(kind, |push| {
         frame.backtrace(push);
     });
     Arch::halt()
+}
+
+/// Marks this CPU as panicking, for [`stopped`] and the report.
+fn mark_panicking() {
+    STOPS[cpu::id()].panicking.store(true, Ordering::Relaxed);
+    // Orders the store before the walk, against the stop's interrupt on
+    // this CPU.
+    compiler_fence(Ordering::SeqCst);
 }
 
 /// Makes this CPU the reporter and stops the others, or halts as a stopped
@@ -207,24 +238,34 @@ fn stop_cpus(me: usize) {
 /// Records this CPU's stop as `kind`, with the addresses `walk` pushes, of
 /// which the first [`STOP_FRAMES`] + 1 are kept. Records nothing if the CPU
 /// has a stop already: a CPU that panicked and halted takes the reporter's
-/// stop later.
+/// stop later. A stop that lands during this CPU's own record ends it as
+/// `kind`, with the addresses written so far, since that record never
+/// resumes; only a panicking CPU's records a panic, so `kind` is its kind.
 fn record(kind: u8, walk: impl FnOnce(&mut dyn FnMut(u64))) {
     let stop = &STOPS[cpu::id()];
-    if stop
+    match stop
         .state
         .compare_exchange(EMPTY, WRITING, Ordering::Relaxed, Ordering::Relaxed)
-        .is_err()
     {
-        return;
+        Ok(_) => {}
+        Err(WRITING) => {
+            // Release, as below.
+            stop.state.store(kind, Ordering::Release);
+            return;
+        }
+        Err(_) => return,
     }
     let mut len = 0;
     walk(&mut |address| {
         if let Some(slot) = stop.addresses.get(len) {
             slot.store(address, Ordering::Relaxed);
             len += 1;
+            // Orders the address before its count, against a stop on this
+            // CPU.
+            compiler_fence(Ordering::SeqCst);
+            stop.len.store(len, Ordering::Relaxed);
         }
     });
-    stop.len.store(len, Ordering::Relaxed);
     // Release, pairing with stop_cpus and Others, for the addresses.
     stop.state.store(kind, Ordering::Release);
 }
@@ -270,7 +311,12 @@ impl fmt::Display for Others {
                 STOPPED => "stopped",
                 PANICKED => "panicked too",
                 _ => {
-                    writeln!(f, "  CPU {other} didn't stop")?;
+                    let how = if stop.panicking.load(Ordering::Relaxed) {
+                        "panicked and didn't stop"
+                    } else {
+                        "didn't stop"
+                    };
+                    writeln!(f, "  CPU {other} {how}")?;
                     continue;
                 }
             };
@@ -353,11 +399,11 @@ impl fmt::Display for Backtrace {
 #[cfg(test)]
 mod tests {
     use core::hint::{black_box, spin_loop};
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use thisos_hal::{BacktraceEnd, Cpu, Platform};
 
-    use super::{REPORTER, STOPPED, STOPS};
+    use super::{NOBODY, PANICKED, REPORTER, STOPPED, STOPS};
     use crate::testing::{self, ExpectPanic};
     use crate::{Arch, cpu, thread};
 
@@ -393,6 +439,48 @@ mod tests {
         message: "stopping the other CPUs",
         after: Some(every_other_cpu_stopped),
     };
+
+    /// The CPU whose panic [`hold_if_asked`] holds, or [`NOBODY`].
+    static HOLD: AtomicUsize = AtomicUsize::new(NOBODY);
+    static HELD: AtomicBool = AtomicBool::new(false);
+
+    /// Spins, with interrupts off, if this CPU is the one [`HOLD`] names.
+    /// The panic handler calls it after its walk and before its claim, the
+    /// window in which a stop finds a panic not yet recorded.
+    pub(super) fn hold_if_asked() {
+        if HOLD.load(Ordering::Relaxed) == cpu::id() {
+            HELD.store(true, Ordering::Release);
+            loop {
+                spin_loop();
+            }
+        }
+    }
+
+    // CPU 1's panic is held until CPU 0's stop interrupts it.
+    #[test_case]
+    const A_PANIC_THAT_A_STOP_INTERRUPTS_IS_REPORTED: ExpectPanic = ExpectPanic {
+        name: "thisos_kernel::panic::tests::a_panic_that_a_stop_interrupts_is_reported",
+        run: || {
+            if cpu::count() > 1 {
+                HOLD.store(1, Ordering::Relaxed);
+                thread::spawn_on(1, || panic!("held before its claim"));
+                testing::spin_until("CPU 1 held in its panic", || HELD.load(Ordering::Acquire));
+            }
+            panic!("stopping CPU 1 in its panic")
+        },
+        message: "stopping CPU 1 in its panic",
+        after: Some(cpu_1_panicked),
+    };
+
+    // finish's stop_others fails the run on another CPU's panic, so this
+    // takes CPU 1's as the one the test expects.
+    fn cpu_1_panicked() -> bool {
+        cpu::count() == 1
+            || STOPS[1]
+                .state
+                .compare_exchange(PANICKED, STOPPED, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+    }
 
     fn every_other_cpu_stopped() -> bool {
         let reporter = REPORTER.load(Ordering::Relaxed);
