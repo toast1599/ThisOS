@@ -182,10 +182,27 @@ impl<M: Pixels> Console<M> {
     /// Writes `text` on lines of its own, each glyph `scale` times its size
     /// in both directions, in the current color. Characters past the
     /// screen's width are dropped. The large text isn't kept in the grid, so
-    /// it disappears when the console next scrolls.
+    /// it disappears when the console next scrolls. A console with no more
+    /// rows than `scale` gets `text` at normal size instead, as a line.
     pub fn write_large(&mut self, text: &str, scale: usize) {
         if self.col != 0 {
             self.newline();
+        }
+        let glyphs = text.chars().map(|c| {
+            u8::try_from(c)
+                .ok()
+                .filter(|byte| (FIRST_GLYPH..=LAST_GLYPH).contains(byte))
+                .unwrap_or(b'?')
+        });
+        // The large text takes `scale` rows above the cursor's.
+        if self
+            .screen
+            .as_ref()
+            .is_some_and(|screen| screen.rows <= scale)
+        {
+            glyphs.for_each(|byte| self.put(byte));
+            self.newline();
+            return;
         }
         for _ in 0..scale {
             self.newline();
@@ -200,11 +217,7 @@ impl<M: Pixels> Console<M> {
         } else {
             screen.stale.start.min(rows.start)..screen.stale.end.max(rows.end)
         };
-        for (i, c) in text.chars().take(screen.cols / scale).enumerate() {
-            let byte = u8::try_from(c)
-                .ok()
-                .filter(|byte| (FIRST_GLYPH..=LAST_GLYPH).contains(byte))
-                .unwrap_or(b'?');
+        for (i, byte) in glyphs.take(screen.cols / scale).enumerate() {
             screen.draw_large(i * scale, top, byte, self.color, scale);
         }
     }
@@ -677,5 +690,18 @@ mod tests {
         large.write_large("@", 2);
         assert_eq!(text(&large, 0), "d");
         assert_doubled(&pixels(&small), &pixels(&large), 16);
+    }
+
+    // Memory has no pixels past the console, so a store there panics.
+    #[test]
+    fn writes_large_text_at_normal_size_when_it_doesnt_fit() {
+        for rows in [2, 4] {
+            let mut console = sized_console(rows * 16, PixelFormat::Bgr);
+            console.write_large("PASS", 4);
+            assert!(
+                (0..rows).any(|row| text(&console, row) == "PASS"),
+                "{rows} rows"
+            );
+        }
     }
 }
