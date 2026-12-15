@@ -336,7 +336,8 @@ impl<'a> Madt<'a> {
     }
 
     /// Every CPU the Local APIC and Local x2APIC entries list, in the
-    /// table's order.
+    /// table's order. One with x2APIC ID 0xffffffff is Disabled whatever
+    /// its flags.
     pub fn cpus(&self) -> impl Iterator<Item = Cpu> + 'a {
         self.entries().filter_map(|(kind, entry)| {
             let (apic_id, uid, flags) = match kind {
@@ -344,7 +345,11 @@ impl<'a> Madt<'a> {
                 LOCAL_X2APIC => (le32(entry, 4)?, le32(entry, 12)?, le32(entry, 8)?),
                 _ => return None,
             };
-            let state = if flags & ENABLED != 0 {
+            // In x2APIC physical mode that ID is the broadcast, so an INIT
+            // to it would reach every CPU, the sender included.
+            let state = if apic_id == u32::MAX {
+                State::Disabled
+            } else if flags & ENABLED != 0 {
                 State::Enabled
             } else if flags & ONLINE_CAPABLE != 0 {
                 State::OnlineCapable
@@ -650,6 +655,19 @@ mod tests {
         // Firmware pads the table with disabled entries that all say 0xff.
         let t = madt(&[local_apic(0, 0xff, 0), local_apic(1, 0xff, 0)]);
         assert!(Madt::new(&t).is_ok());
+    }
+
+    #[test]
+    fn madt_never_offers_the_broadcast_id_to_start() {
+        for flags in [ENABLED, ONLINE_CAPABLE] {
+            let t = madt(&[local_apic(0, 0, ENABLED), local_x2apic(u32::MAX, flags, 1)]);
+            let madt = Madt::new(&t).unwrap();
+            assert!(
+                madt.cpus()
+                    .all(|cpu| cpu.apic_id != u32::MAX || cpu.state == State::Disabled),
+                "flags {flags:#x}"
+            );
+        }
     }
 
     #[test]

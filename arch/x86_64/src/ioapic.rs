@@ -226,11 +226,12 @@ pub fn start(report: &mut dyn FnMut(IrqStart)) {
             found
         });
     }
-    // Compatibility-format entries name the destination in 8 bits, and
-    // a larger ID needs interrupt remapping. The APIC isn't on yet.
+    // Compatibility-format entries name the destination in 8 bits, of
+    // which 0xff is the broadcast, and a larger ID needs interrupt
+    // remapping. The APIC isn't on yet.
     let id = apic::cpuid_id();
-    let Ok(boot_cpu) = u8::try_from(id) else {
-        panic!("the boot CPU's APIC ID {id} doesn't fit an IOAPIC entry");
+    let Some(boot_cpu) = u8::try_from(id).ok().filter(|&id| id != u8::MAX) else {
+        panic!("the boot CPU's APIC ID {id} isn't one an IOAPIC entry can name");
     };
     STATE.init(State {
         chips,
