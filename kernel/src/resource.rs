@@ -76,6 +76,12 @@ impl PortRange {
         Ok(())
     }
 
+    /// The range's first port, for tests that watch what a driver writes.
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub fn first(&self) -> u32 {
+        self.ports.start
+    }
+
     /// The port at `offset`, if a `width` access there stays in the range.
     fn port(&self, offset: u64, width: PortWidth) -> Result<u16, Error> {
         let len = self.ports.end - self.ports.start;

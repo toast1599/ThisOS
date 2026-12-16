@@ -708,6 +708,8 @@ fn port_read(width_arg: u64, handle_arg: u64, offset: u64) -> Result<u64, Error>
 /// `handle_arg` names, as the port-write syscall does.
 fn port_write(width_arg: u64, handle_arg: u64, offset: u64, value: u64) -> Result<u64, Error> {
     let range = ports(handle_arg, Rights::WRITE)?;
+    #[cfg(all(test, target_arch = "x86_64"))]
+    tests::record_com2(&range, offset, value);
     range
         .write(offset, resource::width(width_arg)?, value)
         .map(|()| 0)
@@ -1529,6 +1531,70 @@ mod tests {
         );
         let status = if present { 2 } else { 1 };
         assert_eq!(end, End::Exited(status));
+    }
+
+    // The 'a's take several transmit interrupts, so their echo comes back
+    // after the client has closed and before serial receives the tail.
+    // serial reads the tail's own echo before it exits, so the test
+    // watches what it writes to COM2 instead.
+    #[cfg(target_arch = "x86_64")]
+    #[test_case]
+    fn serial_transmits_a_closed_clients_queued_messages() {
+        const TAIL: &[u8] = b"lost-tail";
+        let present = com2_present();
+        let (client, start) = serial_start(3, 0);
+        if !present {
+            let end = run_program_by("serial", |file, _| start_program(file, start), || {});
+            assert_eq!(end, End::Exited(1), "serial's status without a UART");
+            return;
+        }
+        *TRANSMITTED.lock() = Some(Vec::with_capacity(1024));
+        let end = run_program_by(
+            "serial",
+            |file, _| start_program(file, start),
+            || {
+                let mut first = thisos_hal::ECHO_MARKER.to_vec();
+                first.extend_from_slice(&[b'a'; 300]);
+                for bytes in [first, TAIL.to_vec()] {
+                    let sending = client.send(|| {
+                        Ok(Message {
+                            bytes,
+                            handles: Vec::new(),
+                        })
+                    });
+                    assert_eq!(sending, Ok(()), "sending serial the bytes");
+                }
+                drop(client);
+            },
+        );
+        let transmitted = TRANSMITTED.lock().take().unwrap_or_default();
+        assert_eq!(end, End::Exited(0));
+        assert!(
+            transmitted.windows(TAIL.len()).any(|window| window == TAIL),
+            "serial never wrote the tail to COM2; it wrote {} bytes",
+            transmitted.len()
+        );
+    }
+
+    /// The bytes written to the first port of a range at COM2 while a test
+    /// records them: the transmit register, and the divisor's low byte
+    /// while the latch is on. Taken inside the syscall's big lock.
+    #[cfg(target_arch = "x86_64")]
+    static TRANSMITTED: Lock<Option<Vec<u8>>> = Lock::new(Rank::TEST_LATE, None);
+
+    /// Records `value` in [`TRANSMITTED`] if a port-write syscall writes
+    /// it to COM2's first port. Never grows the buffer, since the syscall
+    /// runs with interrupts off.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn record_com2(range: &PortRange, offset: u64, value: u64) {
+        if range.first() != 0x2f8 || offset != 0 {
+            return;
+        }
+        if let Some(bytes) = TRANSMITTED.lock().as_mut()
+            && bytes.len() < bytes.capacity()
+        {
+            bytes.push(value.to_le_bytes()[0]);
+        }
     }
 
     /// The endpoint serial starts with, carrying COM2's ports, an interrupt

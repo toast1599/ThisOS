@@ -158,7 +158,9 @@ fn serve(uart: &mut Uart, irq: &Irq, client: &Handle<Channel>) -> u64 {
                     uart.enable(IER_RECEIVED, true);
                 }
                 Err((Error::ShouldWait, _)) => uart.enable(IER_RECEIVED, false),
-                Err((Error::PeerClosed, _)) => open = false,
+                // The client's queued messages are still to transmit, so
+                // only the receive branch ends the loop.
+                Err((Error::PeerClosed, _)) => rx.clear(),
                 Err((e, _)) => panic!("sending the client received bytes failed: {e:?}"),
             }
         }
