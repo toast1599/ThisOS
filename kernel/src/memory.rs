@@ -77,8 +77,9 @@ impl MemoryObject {
 
     /// Copies `len` bytes into the object from `offset`, a page or less at
     /// a time: `fill` writes each piece, given its offset from `offset`,
-    /// and the copy stops with `false` at the first piece `fill` refuses,
-    /// with the pieces before it written. Fails with
+    /// and returns how many of its first bytes it wrote. The copy stops
+    /// with `false` at the first piece `fill` writes only part of, with
+    /// the bytes before that part's end written. Fails with
     /// [`Error::OutOfRange`] if the bytes run past the object's end, or
     /// [`Error::Conflict`] while the object is mapped executable; no
     /// executable mapping starts until it is done. Holds no lock while it
@@ -87,7 +88,7 @@ impl MemoryObject {
         &self,
         offset: usize,
         len: usize,
-        mut fill: impl FnMut(usize, &mut [u8]) -> bool,
+        mut fill: impl FnMut(usize, &mut [u8]) -> usize,
     ) -> Result<bool, Error> {
         let pieces = self.pieces(offset, len)?;
         self.uses.lock().start_write()?;
@@ -95,11 +96,12 @@ impl MemoryObject {
         let mut filled = true;
         for (frame, at, done, piece) in pieces {
             let buf = &mut buf[..piece];
-            if !fill(done, buf) {
+            let wrote = fill(done, buf);
+            Arch::write_frame(&self.frames[frame], at, &buf[..wrote]);
+            if wrote < piece {
                 filled = false;
                 break;
             }
-            Arch::write_frame(&self.frames[frame], at, buf);
         }
         self.uses.lock().end_write();
         Ok(filled)

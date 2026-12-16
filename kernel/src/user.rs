@@ -660,7 +660,7 @@ fn memory_write(
     let space = space();
     let copied = big.unlocked(|| {
         object.write(offset, len, |done, piece| {
-            at(addr, done).is_some_and(|addr| copy_from_user(&space, addr, piece))
+            at(addr, done).map_or(0, |addr| copy_from_user(&space, addr, piece))
         })
     })?;
     if copied {
@@ -807,12 +807,12 @@ fn send(handle_arg: u64, buf: u64, len: u64, handles: u64, count_arg: u64) -> Re
     bytes.try_reserve_exact(len).map_err(|_| Error::NoMemory)?;
     bytes.resize(len, 0);
     let space = space();
-    if !copy_from_user(&space, buf, &mut bytes) {
+    if copy_from_user(&space, buf, &mut bytes) < len {
         return Err(Error::BadAddress);
     }
     let mut raw = [0; 4 * MAX_MESSAGE_HANDLES];
     let raw = &mut raw[..4 * count];
-    if !copy_from_user(&space, handles, raw) {
+    if copy_from_user(&space, handles, raw) < raw.len() {
         return Err(Error::BadAddress);
     }
     let mut numbers = [0; MAX_MESSAGE_HANDLES];
@@ -916,7 +916,7 @@ fn wait(items: u64, count_arg: u64, timeout: u64, big: &mut Big) -> Result<u64, 
     // Written back unchanged, so that items the call can't write its result
     // into fail before it blocks rather than after.
     let space = space();
-    if !copy_from_user(&space, items, raw) || !copy_to_user(&space, items, raw) {
+    if copy_from_user(&space, items, raw) < raw.len() || !copy_to_user(&space, items, raw) {
         return Err(Error::BadAddress);
     }
     let mut waits = Vec::new();
@@ -967,7 +967,7 @@ fn write(buf: u64, len: u64, big: &mut Big) -> Result<u64, Error> {
         .ok()
         .and_then(|len| bytes.get_mut(..len))
         .ok_or(Error::TooLong)?;
-    if !copy_from_user(&space(), buf, bytes) {
+    if copy_from_user(&space(), buf, bytes) < bytes.len() {
         return Err(Error::BadAddress);
     }
     let text = str::from_utf8(bytes).map_err(|_| Error::NotUtf8)?;
@@ -993,17 +993,19 @@ fn write(buf: u64, len: u64, big: &mut Big) -> Result<u64, Error> {
 /// [`thisos_hal::AddressSpace::copy_to_user`] does, a page at a time; see
 /// [`by_page`].
 fn copy_to_user(space: &Space, addr: u64, bytes: &[u8]) -> bool {
-    by_page(addr, bytes.len(), |addr, range| {
+    let copied = by_page(addr, bytes.len(), |addr, range| {
         bytes
             .get(range)
             .is_some_and(|chunk| space.copy_to_user(addr, chunk))
-    })
+    });
+    copied == bytes.len()
 }
 
 /// Copies the bytes at `addr` in `space` into `bytes`, as
-/// [`thisos_hal::AddressSpace::copy_from_user`] does, a page at a time;
-/// see [`by_page`].
-fn copy_from_user(space: &Space, addr: u64, bytes: &mut [u8]) -> bool {
+/// [`thisos_hal::AddressSpace::copy_from_user`] does, a page at a time,
+/// and returns how many it copied, all of them unless a page is bad; see
+/// [`by_page`].
+fn copy_from_user(space: &Space, addr: u64, bytes: &mut [u8]) -> usize {
     by_page(addr, bytes.len(), |addr, range| {
         bytes
             .get_mut(range)
@@ -1013,22 +1015,22 @@ fn copy_from_user(space: &Space, addr: u64, bytes: &mut [u8]) -> bool {
 
 /// Splits the `len` bytes at `addr` in user space at page boundaries and
 /// runs `copy` with each piece's address and its range in the `len`
-/// bytes, in order, until it returns false. Returns whether every `copy`
-/// returned true.
-fn by_page(addr: u64, len: usize, mut copy: impl FnMut(u64, Range<usize>) -> bool) -> bool {
+/// bytes, in order, until it returns false. Returns how many bytes the
+/// pieces before that one hold, or `len`.
+fn by_page(addr: u64, len: usize, mut copy: impl FnMut(u64, Range<usize>) -> bool) -> usize {
     let mut addr = addr;
     let mut done = 0;
     while done < len {
         let in_page = 4096 - addr % 4096;
         let end = len.min(done.saturating_add(usize::try_from(in_page).unwrap_or(usize::MAX)));
         if !copy(addr, done..end) {
-            return false;
+            return done;
         }
         // The page was user space, so the next one's address fits.
         addr += in_page;
         done = end;
     }
-    true
+    len
 }
 
 /// A line of user text with its control characters shown as escapes, such
@@ -1318,7 +1320,7 @@ mod tests {
         }
         assert!(!copy_to_user(&space, 0x40_0fff, b"ab"));
         let mut bytes = [0; 2];
-        assert!(copy_from_user(&space, 0x40_0fff, &mut bytes));
+        assert_eq!(copy_from_user(&space, 0x40_0fff, &mut bytes), 2);
         assert_eq!(&bytes, b"a\0");
     }
 
@@ -1749,6 +1751,76 @@ mod tests {
             "a syscall waited {longest} counts for the big lock during a \
              {took}-count read"
         );
+    }
+
+    // The buffer starts half a page into the only mapped page, so the
+    // object's first piece spans that page and the unmapped one after it.
+    #[test_case]
+    fn a_failed_memory_write_keeps_the_bytes_before_the_bad_page() {
+        static BAD_ADDRESS: AtomicBool = AtomicBool::new(false);
+        BAD_ADDRESS.store(false, Ordering::Relaxed);
+        let Some(space) = paging::new_space() else {
+            panic!("no free frame for a space");
+        };
+        let space = Arc::new(space);
+        let Ok(process) = Process::new(Arc::clone(&space)) else {
+            panic!("no memory for a process");
+        };
+        let (Ok(source), Ok(target)) = (MemoryObject::new(2), MemoryObject::new(2)) else {
+            panic!("no frames for two 2-page objects");
+        };
+        let filled = source.write(2048, 2048, |_, piece| {
+            piece.fill(0xab);
+            piece.len()
+        });
+        assert_eq!(filled, Ok(true), "filling the source object");
+        let target = Arc::new(target);
+        let Ok(handle) = process.insert(
+            Object::Memory(Arc::clone(&target)),
+            Rights::READ | Rights::WRITE,
+        ) else {
+            panic!("a new handle table is full");
+        };
+        let addr = space.user_space().start;
+        let Ok(mapping) = Mapping::new(Arc::new(source), Protection::ReadWrite) else {
+            unreachable!("a new object has no mappings to conflict with");
+        };
+        if let Err(e) = space.map(
+            addr,
+            mapping,
+            0,
+            1,
+            Protection::ReadWrite,
+            &mut frames::alloc,
+        ) {
+            panic!("mapping the source object failed: {:?}", e.kind);
+        }
+        let args = [u64::from(handle), 0, addr + 2048, 4096, 0, 0];
+        thread::spawn_in_process(0, space, process, move || {
+            let mut big = Big::lock();
+            let written = syscall(Syscall::MemoryWrite.number(), args, &mut big);
+            drop(big);
+            let failed = matches!(
+                written,
+                Err(Failure {
+                    error: Error::BadAddress,
+                    ..
+                })
+            );
+            BAD_ADDRESS.store(failed, Ordering::Relaxed);
+        });
+        thread::wait_for_exits();
+        assert!(
+            BAD_ADDRESS.load(Ordering::Relaxed),
+            "the write didn't fail with BadAddress"
+        );
+        let mut kept = Vec::new();
+        let read = target.read(0, 2048, |_, piece| {
+            kept.extend_from_slice(piece);
+            true
+        });
+        assert_eq!(read, Ok(true), "reading the target object");
+        assert_eq!(kept, [0xab; 2048], "the bytes before the bad page");
     }
 
     #[test_case]
