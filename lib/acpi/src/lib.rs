@@ -267,7 +267,8 @@ enum Overridden {
     No,
     /// It has one, which routes it.
     To(Route),
-    /// It has one with a reserved flag value, or more than one.
+    /// It has more than one, one with a reserved flag value, or one whose
+    /// GSI an override entry of another IRQ, usable or not, also names.
     Unusable,
 }
 
@@ -398,11 +399,13 @@ impl<'a> Madt<'a> {
                     ..
                 }),
                 None,
-            ) => Overridden::To(Route {
-                gsi,
-                trigger,
-                polarity,
-            }),
+            ) if !self.isa_entries().any(|o| o.irq != irq && o.gsi == gsi) => {
+                Overridden::To(Route {
+                    gsi,
+                    trigger,
+                    polarity,
+                })
+            }
             _ => Overridden::Unusable,
         }
     }
@@ -416,8 +419,9 @@ impl<'a> Madt<'a> {
         })
     }
 
-    /// Every ISA IRQ whose overrides can't route it, by IRQ: it has one
-    /// with a reserved flag value, or more than one.
+    /// Every ISA IRQ whose overrides can't route it, by IRQ: it has more
+    /// than one, one with a reserved flag value, or one whose GSI an
+    /// override entry of another IRQ, usable or not, also names.
     pub fn unusable_overrides(&self) -> impl Iterator<Item = u8> + 'a {
         let madt = *self;
         (0..ISA_IRQS).filter(move |&irq| matches!(madt.overridden(irq), Overridden::Unusable))
@@ -756,6 +760,25 @@ mod tests {
         // GSIs that unusable overrides name stay theirs.
         assert_eq!(madt.isa_route(5), None);
         assert_eq!(madt.isa_route(2), None);
+    }
+
+    #[test]
+    fn overrides_that_share_a_gsi_leave_each_irq_without_a_route() {
+        let t = madt(&[
+            source_override(3, 10, 0b0101),
+            source_override(5, 10, 0b1101),
+            // IRQ 6's reserved polarity makes it unusable, but it still
+            // names GSI 7.
+            source_override(6, 7, 0b10),
+            source_override(7, 7, 0),
+        ]);
+        let madt = Madt::new(&t).unwrap();
+        assert_eq!(madt.overrides().collect::<Vec<_>>(), []);
+        assert_eq!(madt.unusable_overrides().collect::<Vec<_>>(), [3, 5, 6, 7]);
+        for irq in [3, 5, 6, 7, 10] {
+            assert_eq!(madt.isa_route(irq), None, "IRQ {irq}");
+        }
+        assert_eq!(madt.isa_route(1), Some(route(1, Edge, High)));
     }
 
     #[test]
