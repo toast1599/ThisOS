@@ -35,6 +35,9 @@ struct Run {
     held: bool,
     /// The tick the running test started at.
     started: u64,
+    /// Whether the running test returned, which fails a test that expects
+    /// a panic.
+    returned: bool,
 }
 
 /// How many tests this boot has started.
@@ -158,21 +161,27 @@ pub fn run(tests: &'static [&'static dyn Test]) -> ! {
         .filter(|&i| !alone && !expects_panic(tests, i) && (!held || of_cpu(tests, i)))
         .chain(last);
     for (current, test) in order.filter_map(|i| Some((i, *tests.get(i)?))) {
-        *RUN.lock() = Some(Run {
+        let run = Run {
             tests,
             current,
             last,
             alone,
             held,
             started: timer::ticks(),
-        });
+            returned: false,
+        };
+        *RUN.lock() = Some(run);
         log::info!("test {}", test.name());
         STARTED.fetch_add(1, Ordering::Relaxed);
         test.run();
-        assert!(
-            Some(current) != last,
-            "the test returned without the panic it expects"
-        );
+        if Some(current) == last {
+            // The test's expected message could match this one.
+            *RUN.lock() = Some(Run {
+                returned: true,
+                ..run
+            });
+            panic!("the test returned without the panic it expects");
+        }
         // Threads a test left on other CPUs would allocate, free and take
         // locks during the next, whose counts of frames and heap assume
         // the other CPUs idle. While this spins, a panic still names the
@@ -187,6 +196,7 @@ pub fn run(tests: &'static [&'static dyn Test]) -> ! {
         alone,
         held,
         started: timer::ticks(),
+        returned: false,
     });
     log::info!("{} tests passed", tests.len());
     finish(true)
@@ -238,9 +248,9 @@ pub fn fail() -> ! {
 }
 
 /// Ends the run after a panic's report: with success when the running test
-/// expects a panic whose message contains what it names, its `after` check
-/// holds if it has one, and no tick arrives, which also makes it the last,
-/// and with failure otherwise.
+/// expects a panic whose message contains what it names, didn't return,
+/// its `after` check holds if it has one, and no tick arrives, which also
+/// makes it the last, and with failure otherwise.
 pub fn panicked(message: &dyn fmt::Display) -> ! {
     // The panic path takes no checked lock: it must not panic again.
     let passed = RUN.try_lock_unlisted().is_some_and(|mut run| {
@@ -250,9 +260,7 @@ pub fn panicked(message: &dyn fmt::Display) -> ! {
         let Some(test) = run.tests.get(run.current) else {
             return false;
         };
-        let passed = test
-            .expected_panic()
-            .is_some_and(|expected| contains(message, expected))
+        let passed = expected(*test, message, run.returned)
             && test.after_panic().is_none_or(|after| after())
             && quiet();
         if passed {
@@ -261,6 +269,15 @@ pub fn panicked(message: &dyn fmt::Display) -> ! {
         passed
     });
     finish(passed)
+}
+
+/// Whether `test` ended as it expects: in a panic whose message contains
+/// what it names, not by returning.
+fn expected(test: &dyn Test, message: &dyn fmt::Display, returned: bool) -> bool {
+    !returned
+        && test
+            .expected_panic()
+            .is_some_and(|expected| contains(message, expected))
 }
 
 /// Whether no tick arrives within [`MAX_SPINS`] spins, as none should
@@ -639,6 +656,7 @@ mod tests {
             alone: false,
             held: false,
             started: 0,
+            returned: false,
         };
         let second = TESTS[1].name();
         assert_eq!(
@@ -663,6 +681,21 @@ mod tests {
             ..run(4)
         };
         assert_eq!(brief(Some(alone), true), "summary: 1 ok, 3 not run\n");
+    }
+
+    // The runner's own panic for a test that returned could hold whatever
+    // message the test expects, "" above all.
+    #[test_case]
+    fn a_panic_test_that_returns_fails_whatever_it_expects() {
+        let test = ExpectPanic {
+            name: "returns",
+            run: || {},
+            message: "",
+            after: None,
+        };
+        let runners = "the test returned without the panic it expects";
+        assert!(!super::expected(&test, &runners, true));
+        assert!(super::expected(&test, &"any panic", false));
     }
 
     // The logger's panic test comes first in the test list, so this one
