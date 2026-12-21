@@ -106,6 +106,15 @@ impl Registers {
     }
 }
 
+/// Whether [`init`] turned the CPU interface's system registers on.
+static ON: AtomicBool = AtomicBool::new(false);
+
+/// Whether [`init`] turned the CPU interface's system registers on, so
+/// that they may be written. Before that they may not exist at all.
+pub(crate) fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
 /// Sets up the distributor and the boot CPU's redistributor and CPU
 /// interface at `phys_offset` plus the addresses in `devices`, to deliver
 /// the timer's interrupt to this CPU as an IRQ. Panics if called twice, or
@@ -170,6 +179,7 @@ pub fn init(phys_offset: u64, devices: &Devices) {
         sysreg::read_icc_sre() & 1 != 0,
         "EL2 keeps the GIC's system registers off"
     );
+    ON.store(true, Ordering::Relaxed);
     // SAFETY: 0xff lets every priority through; interrupts stay masked in
     // DAIF until the kernel turns them on.
     unsafe { sysreg::write_icc_pmr(0xff) };

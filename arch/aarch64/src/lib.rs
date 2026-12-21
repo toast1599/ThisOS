@@ -92,9 +92,9 @@ impl Cpu for Aarch64 {
         // masks it, and the timer's stays pending once its compare value
         // passes, so wfi would return at once for good. A priority mask of 0
         // keeps every interrupt from the CPU. Before gic::init turns on the
-        // system registers, writing it is undefined, but nothing can be
-        // pending then.
-        if sysreg::read_icc_sre() & 1 != 0 {
+        // system registers, a core without the GICv3 interface has none and
+        // traps on any access, but nothing can be pending then.
+        if gic::on() {
             // SAFETY: A mask of 0 lets no interrupt through.
             unsafe { sysreg::write_icc_pmr(0) };
         }
