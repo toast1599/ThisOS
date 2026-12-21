@@ -9,7 +9,6 @@
 
 extern crate alloc;
 
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -138,7 +137,19 @@ fn read(ramdisk: &Handle<Memory>, name: &str) -> Result<Vec<u8>, Error> {
             return Err(Error::Missing);
         };
         if header.name() == name {
-            let mut file = vec![0; size(header.size())];
+            let len = size(header.size());
+            // A read of no bytes fails only past the object's end, so a
+            // header can't make the heap grow beyond the ramdisk.
+            ramdisk
+                .read(offset + BLOCK + len, &mut [])
+                .map_err(|e| match e {
+                    thisos_rt::Error::OutOfRange => Error::Ramdisk(thisos_ustar::Error::Truncated),
+                    e => Error::Syscall(e),
+                })?;
+            let mut file = Vec::new();
+            file.try_reserve_exact(len)
+                .map_err(|_| Error::Syscall(thisos_rt::Error::NoMemory))?;
+            file.resize(len, 0);
             ramdisk.read(offset + BLOCK, &mut file)?;
             return Ok(file);
         }

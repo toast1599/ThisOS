@@ -1,8 +1,8 @@
 //! Checks the process-building, memory-copy, send, receive, wait, port and
-//! interrupt syscalls from Rust: what they do, and how they fail. A kernel
-//! test runs it as the kernel runs init, and a check that fails panics,
-//! which exits with status 101 after logging where. A normal boot never
-//! runs it.
+//! interrupt syscalls from Rust, what they do and how they fail, and that
+//! the loader refuses a file past the ramdisk's end. A kernel test runs it
+//! as the kernel runs init, and a check that fails panics, which exits with
+//! status 101 after logging where. A normal boot never runs it.
 
 #![no_std]
 #![no_main]
@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -17,6 +18,7 @@ use thisos_rt::{
     Channel, Error, Handle, Memory, Process, ReceiveError, Resource, Rights, Signals, Start,
     USER_SPACE_END,
 };
+use thisos_ustar::BLOCK;
 
 thisos_rt::entry!(main);
 
@@ -48,6 +50,7 @@ fn main(Start { handles, .. }: Start) -> u64 {
     };
     memory_copies();
     the_ramdisk_is_read_only(&ramdisk.cast());
+    the_loader_refuses_a_file_past_the_ramdisk();
     building_a_process();
     starting_a_process();
     process_ends();
@@ -118,6 +121,29 @@ fn the_ramdisk_is_read_only(ramdisk: &Handle<Memory>) {
     ok(ramdisk.read(257, &mut magic));
     assert_eq!(&magic, b"ustar\0", "the ramdisk's first header");
     assert_eq!(ramdisk.write(0, b"x"), Err(Error::AccessDenied));
+}
+
+fn the_loader_refuses_a_file_past_the_ramdisk() {
+    let mut header = [0; BLOCK];
+    header[..3].copy_from_slice(b"big");
+    // The size field: 8 GiB - 1, far more than QEMU's memory.
+    header[124..136].copy_from_slice(b"77777777777\0");
+    header[156] = b'0';
+    header[257..265].copy_from_slice(b"ustar\x0000");
+    header[148..156].fill(b' ');
+    let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+    header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    let ramdisk = memory(4096);
+    ok(ramdisk.write(0, &header));
+    assert!(
+        matches!(
+            thisos_loader::load(&ramdisk, "big"),
+            Err(thisos_loader::Error::Ramdisk(
+                thisos_ustar::Error::Truncated
+            ))
+        ),
+        "the loader took a file past the ramdisk's end"
+    );
 }
 
 fn building_a_process() {

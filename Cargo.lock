@@ -147,7 +147,9 @@ dependencies = [
 name = "thisos-checks"
 version = "0.4.0"
 dependencies = [
+ "thisos-loader",
  "thisos-rt",
+ "thisos-ustar",
 ]
 
 [[package]]

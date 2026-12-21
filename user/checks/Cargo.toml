@@ -12,7 +12,9 @@ test = false
 bench = false
 
 [dependencies]
+thisos-loader.workspace = true
 thisos-rt.workspace = true
+thisos-ustar.workspace = true
 
 [lints]
 workspace = true
