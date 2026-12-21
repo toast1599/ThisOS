@@ -7,10 +7,12 @@
 //! [`Lock::try_lock`] isn't checked, since it can't wait, but its lock goes
 //! on the list like any other.
 //!
-//! Each CPU keeps the list of locks held on it, at most [`MAX_HELD`]. The
-//! list belongs to the thread running there: the scheduler swaps it with
-//! [`switch_held`], and an interrupt handler's locks go on the interrupted
-//! thread's list and come off before it returns.
+//! Each CPU keeps the list of locks held on it: at most [`MAX_HELD`] ranked
+//! below [`Rank::PROCESS_END`], and room for one of each rank from there
+//! up. The list belongs to the thread running there: the scheduler swaps it
+//! with [`switch_held`], and an interrupt handler's locks, all ranked from
+//! [`Rank::PROCESS_END`] up, go on the interrupted thread's list and come
+//! off before it returns.
 //!
 //! Locks change the list with interrupts on, since masking them for each
 //! change cost about 55 cycles a lock under KVM, more than the lock itself.
@@ -51,8 +53,26 @@ use core::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering, compiler_f
 /// The most CPUs the lists cover.
 pub const MAX_CPUS: usize = 64;
 
-/// The most locks one thread holds at once.
+/// The most locks ranked below [`Rank::PROCESS_END`] one thread holds at
+/// once. Handlers' locks don't count against it.
 pub const MAX_HELD: usize = 8;
+
+/// One slot for each rank from [`Rank::PROCESS_END`] up, the ranks that
+/// interrupt handlers take. Rank order lets a CPU hold one of each at most.
+const HANDLER_ROOM: usize = {
+    let mut count = 0;
+    let mut i = 0;
+    while i < Rank::ALL.len() {
+        if Rank::ALL[i].number >= Rank::PROCESS_END.number {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+};
+
+/// The held list's length.
+const HELD_SLOTS: usize = MAX_HELD + HANDLER_ROOM;
 
 /// What the locks need from the machine.
 pub trait Platform {
@@ -190,7 +210,7 @@ const NO_THREAD: u64 = u64::MAX;
 /// One CPU's state. Only that CPU changes its list and the rank it spins
 /// for, in the order the module's docs give; any CPU reads them.
 struct PerCpu {
-    held: [AtomicU16; MAX_HELD],
+    held: [AtomicU16; HELD_SLOTS],
     len: AtomicUsize,
     thread: AtomicU64,
     spinning: AtomicU16,
@@ -199,7 +219,7 @@ struct PerCpu {
 impl PerCpu {
     const fn new() -> Self {
         Self {
-            held: [const { AtomicU16::new(NONE) }; MAX_HELD],
+            held: [const { AtomicU16::new(NONE) }; HELD_SLOTS],
             len: AtomicUsize::new(0),
             thread: AtomicU64::new(NO_THREAD),
             spinning: AtomicU16::new(NONE),
@@ -215,7 +235,7 @@ impl PerCpu {
 
     fn snapshot(&self) -> Saved {
         let mut saved = Saved {
-            len: self.len.load(Ordering::Relaxed).min(MAX_HELD),
+            len: self.len.load(Ordering::Relaxed).min(HELD_SLOTS),
             ..Saved::default()
         };
         for (to, from) in saved.held.iter_mut().zip(&self.held).take(saved.len) {
@@ -235,9 +255,14 @@ impl PerCpu {
 
     fn push(&self, rank: Rank) {
         let len = self.len.load(Ordering::Relaxed);
+        let room = if rank.number >= Rank::PROCESS_END.number {
+            HELD_SLOTS
+        } else {
+            MAX_HELD
+        };
         assert!(
-            len < MAX_HELD,
-            "taking {rank} with {MAX_HELD} locks held already: {}",
+            len < room,
+            "taking {rank} with {len} locks held already: {}",
             self.snapshot()
         );
         self.len.store(len + 1, Ordering::Relaxed);
@@ -302,7 +327,7 @@ pub fn running<P: Platform>(thread: u64) {
 /// spinning for, since a tick can preempt a spin. A new thread holds none.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Saved {
-    held: [u16; MAX_HELD],
+    held: [u16; HELD_SLOTS],
     len: usize,
     spinning: u16,
 }
@@ -341,8 +366,9 @@ pub fn switch_held<P: Platform>(next: &Saved) -> Saved {
         left.held[len] = NONE;
         left.len = len;
         assert!(
-            next.len < MAX_HELD,
-            "a thread left holding {MAX_HELD} locks: {next}"
+            next.len < HELD_SLOTS,
+            "a thread left holding {} locks: {next}",
+            next.len
         );
         let mut arriving = *next;
         arriving.held[arriving.len] = switching;
@@ -409,9 +435,10 @@ impl<T, P: Platform> Lock<T, P> {
     }
 
     /// Takes the lock, spinning until it's free. Panics in debug builds if
-    /// a lock of this rank or above is held, when [`MAX_HELD`] are held,
-    /// and after spinning for a second while both this thread and the
-    /// holder ran, or the holder waited to get this CPU back.
+    /// a lock of this rank or above is held, when the list has no room for
+    /// it (see [`MAX_HELD`]), and after spinning for a second while both
+    /// this thread and the holder ran, or the holder waited to get this CPU
+    /// back.
     pub fn lock(&self) -> Guard<'_, T, P> {
         if cfg!(debug_assertions) {
             self.check_order(&CPUS[P::cpu()]);
@@ -424,7 +451,8 @@ impl<T, P: Platform> Lock<T, P> {
     }
 
     /// Takes the lock if it's free, whatever is held: a try can't wait, so
-    /// it can't deadlock. Panics when [`MAX_HELD`] are held.
+    /// it can't deadlock. Panics when the list has no room for it (see
+    /// [`MAX_HELD`]).
     pub fn try_lock(&self) -> Option<Guard<'_, T, P>> {
         self.mutex.try_lock().map(|guard| self.listed(guard))
     }
@@ -698,6 +726,39 @@ mod tests {
         let locks: std::vec::Vec<TestLock> =
             (0..9).map(|_| TestLock::new(Rank::TEST_INNER, 0)).collect();
         let _guards: std::vec::Vec<_> = locks.iter().map(Lock::try_lock).collect();
+    }
+
+    // A handler's locks go on the list of the thread it interrupts.
+    #[test]
+    fn handler_ranks_fit_past_eight_held_locks() {
+        let outer: std::vec::Vec<TestLock> = (0..MAX_HELD)
+            .map(|_| TestLock::new(Rank::TEST_INNER, 0))
+            .collect();
+        let _outer: std::vec::Vec<_> = outer.iter().map(Lock::try_lock).collect();
+        let handlers: std::vec::Vec<TestLock> = Rank::ALL
+            .iter()
+            .filter(|rank| rank.number >= Rank::PROCESS_END.number)
+            .map(|&rank| TestLock::new(rank, 0))
+            .collect();
+        let _handlers: std::vec::Vec<_> = handlers.iter().map(Lock::lock).collect();
+        assert_eq!(held(Host::cpu()).len, MAX_HELD + handlers.len());
+    }
+
+    // A tick can preempt a thread holding 8 locks, and switch back to it.
+    #[test]
+    fn a_thread_that_left_holding_eight_locks_comes_back() {
+        let scheduler = TestLock::new(Rank::SCHEDULER, 0);
+        let mut left = Saved::default();
+        left.held[..MAX_HELD].fill(Rank::TEST_INNER.number);
+        left.len = MAX_HELD;
+        let guard = scheduler.lock();
+        let before = switch_held::<Host>(&left);
+        drop(guard);
+        let guard = scheduler.lock();
+        let back = switch_held::<Host>(&before);
+        drop(guard);
+        assert_eq!(back, left);
+        assert_eq!(held(Host::cpu()), Saved::default());
     }
 
     #[test]

@@ -147,7 +147,7 @@ Every lock in the kernel, and each user space's mappings lock in the arch crates
 - Every lock has a `Rank` from the table in `lib/locks`, and `lock()` takes it only when its rank is above every lock the thread holds. Debug and test builds panic otherwise, naming both. A new lock gets a rank between the locks taken around it, and two locks that nest need different ranks.
 - Locks that a trap or interrupt handler takes (the scheduler, the log's sinks and ring, a process's end, an IRQ's line) rank above every lock taken with interrupts on, since the handler can arrive while any of those is held.
 - `try_lock()` skips the rank check, since it can't wait, but its lock goes on the held list like any other.
-- A thread holds at most 8 locks, and a ninth panics.
+- A thread holds at most 8 locks ranked below `PROCESS_END`, and a ninth panics. The held list has room past them for one lock of each rank from `PROCESS_END` up, which interrupt handlers take on the interrupted thread's list.
 - `try_lock_unlisted()` is for the panic path and the test harness's handlers alone. It leaves the held list and the holder record alone, so a report never panics over them.
 - Spinning more than 1 s panics in every build, naming the lock, the spinning CPU and thread, and the holder.
 

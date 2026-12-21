@@ -883,6 +883,7 @@ mod tests {
 
     use thisos_abi::Rights;
     use thisos_hal::{BacktraceEnd, Probe, Trap};
+    use thisos_locks::MAX_HELD;
 
     use super::*;
     use crate::frames;
@@ -917,6 +918,15 @@ mod tests {
         message: "a thread parked holding [TEST_OUTER]",
         after: None,
     };
+
+    // Each tick's handler takes the scheduler's lock on this thread's list.
+    #[test_case]
+    fn ticks_come_while_a_thread_holds_eight_locks() {
+        static HELD: [Lock<()>; MAX_HELD] = [const { Lock::new(Rank::TEST_OUTER, ()) }; MAX_HELD];
+        let _held = HELD.each_ref().map(Lock::try_lock);
+        let start = timer::ticks();
+        spin_until("two ticks", || timer::ticks() >= start + 2);
+    }
 
     // The holder spins on CPU 1, so it runs all through the spin. With one
     // CPU an unlisted guard names no holder, so the count runs all the same.
