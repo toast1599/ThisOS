@@ -104,14 +104,26 @@ unsafe impl Sync for Tss {}
 const RSP0: usize = offset_of!(TaskStateSegment, privilege_stack_table);
 const IST: usize = offset_of!(TaskStateSegment, interrupt_stack_table);
 
+/// How many IST slots the TSS has. The copy keeps a reference out of the
+/// packed struct.
+const IST_LEN: usize = {
+    let ist = TaskStateSegment::new().interrupt_stack_table;
+    ist.len()
+};
+
 const _: () =
     assert!((offset_of!(Tss, tss) + RSP0) % 8 == 0 && (offset_of!(Tss, tss) + IST) % 8 == 0);
 const _: () = assert!(offset_of!(Block, tss) % 8 == 0);
 
 impl Tss {
-    /// IST slot `index`, as an atomic.
+    /// IST slot `index`, as an atomic. Panics past the TSS's last slot.
     pub fn slot(&self, index: u16) -> &AtomicU64 {
-        self.word(IST + 8 * usize::from(index))
+        let index = usize::from(index);
+        assert!(
+            index < IST_LEN,
+            "IST slot {index} is past the TSS's {IST_LEN}"
+        );
+        self.word(IST + 8 * index)
     }
 
     /// The TSS itself, for its descriptor.
@@ -132,10 +144,11 @@ impl Tss {
             .cast::<u8>()
             .wrapping_add(offset)
             .cast::<u64>();
-        // SAFETY: Its callers pass RSP0's offset or an IST slot's, inside
-        // this TSS, so word lives as long as the reference returned. It is
-        // 8-aligned, as Tss's layout makes those slots. Rust code reaches it
-        // only through atomics, since Tss hands out no other reference.
+        // SAFETY: Its callers pass RSP0's offset or, as slot checks, an IST
+        // slot's, inside this TSS, so word lives as long as the reference
+        // returned. It is 8-aligned, as Tss's layout makes those slots. Rust
+        // code reaches it only through atomics, since Tss hands out no other
+        // reference.
         unsafe { AtomicU64::from_ptr(word) }
     }
 }
@@ -289,5 +302,16 @@ pub unsafe fn init_cpu(index: usize) {
             unsafe { Msr::new(pat::IA32_PAT).write(value) };
         }
         apic::enable_on_ap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "IST slot 7")]
+    fn an_ist_slot_past_the_last_panics() {
+        Block::new().tss.slot(7);
     }
 }
