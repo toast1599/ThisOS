@@ -236,6 +236,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "thisos-keyboard"
+version = "0.4.0"
+
+[[package]]
 name = "thisos-loader"
 version = "0.4.0"
 dependencies = [
