@@ -230,6 +230,15 @@ pub const HALT_TEST_FILE: &str = "halt-test";
 /// What a QEMU test boot writes as it halts for [`HALT_TEST_FILE`].
 pub const HALT_MARKER: &str = "halting for xtask to time";
 
+/// The ramdisk file that tells a QEMU test boot that xtask presses keys once
+/// the boot writes [`KEYS_MARKER`]. xtask adds it to the boot that runs the
+/// test of the keyboard driver, and reads its name from here. Without it, as
+/// on the laptop, that test only sets the keyboard up.
+pub const KEYS_TEST_FILE: &str = "keys-test";
+
+/// What a QEMU test writes to COM1 once it is ready for xtask's keys.
+pub const KEYS_MARKER: &str = "waiting for xtask's keys";
+
 /// The line a QEMU test writes to COM2 before the bytes it wants echoed.
 /// xtask's peer on COM2 discards everything before it, because the
 /// firmware draws its console on COM2 too and would read its own output,

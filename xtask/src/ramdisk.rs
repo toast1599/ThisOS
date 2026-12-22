@@ -8,7 +8,7 @@ use tar::{Archive, Builder, EntryType, Header};
 
 /// The packages of the programs the ramdisk carries. Each is filed under
 /// its name without the `thisos-` prefix.
-pub const PROGRAMS: [&str; 7] = [
+pub const PROGRAMS: [&str; 8] = [
     "thisos-init",
     "thisos-hello",
     "thisos-fault",
@@ -16,6 +16,7 @@ pub const PROGRAMS: [&str; 7] = [
     "thisos-pong",
     "thisos-checks",
     "thisos-serial",
+    "thisos-i8042",
 ];
 
 /// The name `package`'s program has in the ramdisk.

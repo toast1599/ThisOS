@@ -4,6 +4,7 @@
 //! channel, both on one CPU, where `ping` times every round trip; then a
 //! pair for each other CPU, with `ping` on that same CPU and `pong` on the
 //! other, where it times the 16-byte one. Once the last pair has ended it
+//! starts `i8042`, says whether the keyboard works and ends it, and then
 //! starts `serial` on COM2, writes every time and how each program ended
 //! to it, and waits for it to end; then it prints them.
 
@@ -27,6 +28,12 @@ thisos_rt::entry!(main);
 /// COM2's first port and its ISA IRQ.
 const COM2: u16 = 0x2f8;
 const COM2_IRQ: u8 = 3;
+
+/// The i8042's data port, its status and command port, and its keyboard's
+/// ISA IRQ. The kernel keeps ports between the two.
+const I8042_DATA: u16 = 0x60;
+const I8042_CONTROL: u16 = 0x64;
+const KEYBOARD_IRQ: u8 = 1;
 
 fn main(Start { args, handles }: Start) -> u64 {
     // The kernel's arguments are init's name and the number of CPUs
@@ -62,6 +69,7 @@ fn main(Start { args, handles }: Start) -> u64 {
         ends.push((cpu, talk(&ramdisk, home, cpu, &mut lines)));
     }
     lines.push(format!("{hellos}, {fault}, {}", talked(&ends)));
+    check_keyboard(&ramdisk, &root);
     // Printed only once every pair and serial have ended, so that the
     // kernel's lines for each end don't come between them, one screen
     // holds them all, and the summary is the last.
@@ -70,6 +78,46 @@ fn main(Start { args, handles }: Start) -> u64 {
         println!("init: {line}");
     }
     0
+}
+
+/// Starts `i8042`, waits until the keyboard is set up or the driver has
+/// given up, closes init's end, which ends the driver, and prints how it
+/// went. Where the root resource grants no ports, as on aarch64, it says so
+/// and does nothing else.
+fn check_keyboard(ramdisk: &Handle<Memory>, root: &Handle<Resource>) {
+    let rights = Rights::READ | Rights::WRITE | Rights::TRANSFER;
+    let mut handles = Vec::new();
+    for port in [I8042_DATA, I8042_CONTROL] {
+        match root.ports(port, 1, rights) {
+            Ok(ports) => handles.push(ports.into_unknown()),
+            Err(Error::AccessDenied) => {
+                println!("init: i8042: cutting port {port:#x} failed: AccessDenied");
+                return;
+            }
+            Err(e) => panic!("cutting port {port:#x} failed: {e:?}"),
+        }
+    }
+    match root.interrupt(KEYBOARD_IRQ, rights) {
+        Ok(irq) => handles.push(irq.into_unknown()),
+        Err(e) => {
+            println!("init: i8042: cutting IRQ {KEYBOARD_IRQ} failed: {e:?}");
+            return;
+        }
+    }
+    let (keys, client) = channel();
+    handles.push(client.into_unknown());
+    let driver = start(ramdisk, &["i8042"], handles, None);
+    if let Err(e) = keys.wait(Signals::READABLE | Signals::PEER_CLOSED, None) {
+        panic!("waiting for i8042 failed: {e:?}");
+    }
+    drop(keys);
+    match end(&driver) {
+        Ok(0) => println!("init: i8042: the keyboard is ready"),
+        Ok(1) => println!("init: i8042: no controller at {I8042_CONTROL:#x}"),
+        Ok(2) => println!("init: i8042: setting up the keyboard failed"),
+        Ok(status) => println!("init: i8042 exited with status {status:#x}"),
+        Err(e) => panic!("i8042's status: {e:?}"),
+    }
 }
 
 /// Starts `serial` with COM2's ports and IRQ, sends it `lines`, each after

@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["kernel", "hal", "abi", "arch/x86_64", "arch/aarch64", "lib/acpi", "lib/console", "lib/elf", "lib/fdt", "lib/frames", "lib/handles", "lib/regions", "lib/channels", "lib/ustar", "lib/keyboard", "lib/logring", "lib/locks", "user/rt", "user/loader", "user/io", "user/init", "user/hello", "user/fault", "user/ping", "user/pong", "user/checks", "user/serial"]
+members = ["kernel", "hal", "abi", "arch/x86_64", "arch/aarch64", "lib/acpi", "lib/console", "lib/elf", "lib/fdt", "lib/frames", "lib/handles", "lib/regions", "lib/channels", "lib/ustar", "lib/keyboard", "lib/logring", "lib/locks", "user/rt", "user/loader", "user/io", "user/init", "user/hello", "user/fault", "user/ping", "user/pong", "user/checks", "user/serial", "user/i8042"]
 # The aarch64 arch crate builds only for aarch64, so a plain cargo build at
 # the root, which targets x86_64-unknown-none, leaves it out.
-default-members = ["kernel", "hal", "abi", "arch/x86_64", "lib/acpi", "lib/console", "lib/elf", "lib/fdt", "lib/frames", "lib/handles", "lib/regions", "lib/channels", "lib/ustar", "lib/keyboard", "lib/logring", "lib/locks", "user/rt", "user/loader", "user/io", "user/init", "user/hello", "user/fault", "user/ping", "user/pong", "user/checks", "user/serial"]
+default-members = ["kernel", "hal", "abi", "arch/x86_64", "lib/acpi", "lib/console", "lib/elf", "lib/fdt", "lib/frames", "lib/handles", "lib/regions", "lib/channels", "lib/ustar", "lib/keyboard", "lib/logring", "lib/locks", "user/rt", "user/loader", "user/io", "user/init", "user/hello", "user/fault", "user/ping", "user/pong", "user/checks", "user/serial", "user/i8042"]
 
 [workspace.package]
 version = "0.4.0"
@@ -26,6 +26,7 @@ thisos-handles = { path = "lib/handles" }
 thisos-regions = { path = "lib/regions" }
 thisos-channels = { path = "lib/channels" }
 thisos-ustar = { path = "lib/ustar" }
+thisos-keyboard = { path = "lib/keyboard" }
 thisos-logring = { path = "lib/logring" }
 thisos-locks = { path = "lib/locks" }
 thisos-rt = { path = "user/rt" }

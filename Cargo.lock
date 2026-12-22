@@ -200,6 +200,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "thisos-i8042"
+version = "0.4.0"
+dependencies = [
+ "thisos-io",
+ "thisos-keyboard",
+ "thisos-rt",
+]
+
+[[package]]
 name = "thisos-init"
 version = "0.4.0"
 dependencies = [

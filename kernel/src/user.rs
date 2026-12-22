@@ -1617,6 +1617,64 @@ mod tests {
         }
     }
 
+    // xtask presses Shift+H, I, Ctrl+C, Up, Backspace, Caps Lock, A, Caps
+    // Lock, B and Enter once the marker is out. Up types nothing, and each
+    // Caps Lock has the driver talk to the keyboard while keys come in.
+    // Where no one presses keys, as on the laptop, the driver still has to
+    // set the keyboard up.
+    #[cfg(target_arch = "x86_64")]
+    #[test_case]
+    fn i8042_sends_what_is_typed() {
+        const TYPED: &[u8] = b"Hi\x03\x7fAb\r";
+        let rights = Rights::READ | Rights::WRITE;
+        let cut = (
+            PortRange::cut(0x60, 1),
+            PortRange::cut(0x64, 1),
+            Interrupt::cut(1),
+        );
+        let (Ok(data), Ok(control), Ok(irq)) = cut else {
+            panic!("cutting the i8042's ports and IRQ failed");
+        };
+        let (client, driver) = channel::pair();
+        let handles = vec![
+            (Object::Ports(Arc::new(data)), rights),
+            (Object::Ports(Arc::new(control)), rights),
+            (Object::Interrupt(Arc::new(irq)), rights),
+            (Object::Channel(Arc::new(driver)), ENDPOINT_RIGHTS),
+        ];
+        let start = start_message(b"i8042\0", handles);
+        let mut typed = Vec::new();
+        let end = run_program_by(
+            "i8042",
+            |file, _| start_program(file, start),
+            || {
+                // The client's close, as the closure ends, ends the driver.
+                let client = Arc::new(client);
+                let items = [(Waitable::Channel(client.clone()), Signals::READABLE)];
+                let receive = || {
+                    let deadline = wait::deadline(10_000_000_000);
+                    let ready =
+                        wait::wait(&items, &mut [Signals::NONE], deadline, &mut Big::none());
+                    assert_eq!(ready, Ok(1), "waiting for i8042");
+                    match client.receive(|message| Ok(message.bytes)) {
+                        Ok(bytes) => bytes,
+                        Err(e) => panic!("receiving from i8042 failed: {e:?}"),
+                    }
+                };
+                assert_eq!(receive(), [], "i8042's first message");
+                if find_in_ramdisk(thisos_hal::KEYS_TEST_FILE).is_none() {
+                    return;
+                }
+                log::info!("{}", thisos_hal::KEYS_MARKER);
+                while typed.len() < TYPED.len() {
+                    typed.extend(receive());
+                }
+                assert_eq!(typed, TYPED);
+            },
+        );
+        assert_eq!(end, End::Exited(0));
+    }
+
     /// The endpoint serial starts with, carrying COM2's ports, an interrupt
     /// object for ISA IRQ `line` and an endpoint, and that endpoint's peer,
     /// with `queued` empty messages waiting on it.
