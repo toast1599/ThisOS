@@ -4,7 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,12 +12,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use ovmf_prebuilt::{FileType, Prebuilt, Source};
 use thisos_hal::{
-    ECHO_MARKER, HALT_MARKER, HALT_TEST_FILE, HOLD_CPU_FILE, PANIC_TEST_FILE, TestEnd,
+    ECHO_MARKER, HALT_MARKER, HALT_TEST_FILE, HOLD_CPU_FILE, KEYS_MARKER, KEYS_TEST_FILE,
+    PANIC_TEST_FILE, TestEnd,
 };
 use thisos_report as report;
 
 use crate::build::{self, Arch, Kernel};
 use crate::cmd::attached;
+use crate::qmp;
 use crate::ramdisk;
 
 const OVMF: Source = Source::EDK2_STABLE202605_R1;
@@ -75,11 +77,19 @@ pub fn run(arch: Arch, release: bool, gdb: bool, cpus: u32) -> Result<()> {
 /// three or more CPUs, it then boots once more with [`HOLD_CPU_FILE`] in
 /// the ramdisk. Last, it boots with [`HALT_TEST_FILE`]; see [`halt_test`].
 /// On x86_64, COM2 is connected to a peer that echoes every byte after
-/// [`ECHO_MARKER`]. `tcg` uses TCG even where KVM is usable.
+/// [`ECHO_MARKER`], and the first boot has [`KEYS_TEST_FILE`] in the
+/// ramdisk and gets [`qmp::press_keys`]'s keys. `tcg` uses TCG even where
+/// KVM is usable.
 pub fn test(arch: Arch, ramdisk: Option<&Path>, cpus: u32, tcg: bool, elf: &Path) -> Result<()> {
     boot_all(elf, |panic_test| {
         let number = panic_test.to_string();
-        let file = (panic_test > 0).then_some((PANIC_TEST_FILE, number.as_bytes()));
+        let file = if panic_test > 0 {
+            Some((PANIC_TEST_FILE, number.as_bytes()))
+        } else if arch == Arch::X86_64 && ramdisk.is_some() {
+            Some((KEYS_TEST_FILE, &b""[..]))
+        } else {
+            None
+        };
         boot_test(arch, ramdisk, cpus, tcg, elf, file)
     })?;
     // With one AP, none starts after the held one.
@@ -122,7 +132,8 @@ fn boot_all(elf: &Path, mut boot: impl FnMut(u32) -> Result<bool>) -> Result<()>
 
 /// Boots a kernel test ELF with `file`, a name and its bytes, added to a
 /// copy of the ramdisk, and returns whether the kernel reports another
-/// panic-expecting test to run.
+/// panic-expecting test to run. With [`KEYS_TEST_FILE`] it presses the
+/// test's keys once the kernel has written [`KEYS_MARKER`].
 fn boot_test(
     arch: Arch,
     ramdisk: Option<&Path>,
@@ -132,13 +143,48 @@ fn boot_test(
     file: Option<(&str, &[u8])>,
 ) -> Result<bool> {
     let mut qemu = test_qemu(arch, ramdisk, cpus, tcg, elf, file)?;
+    let marked = if file.is_some_and(|(name, _)| name == KEYS_TEST_FILE) {
+        let (marked, mark) = mpsc::channel();
+        let port = qmp::press_keys(mark)?;
+        qemu.arg("-chardev")
+            .arg(format!("socket,id=qmp,host=127.0.0.1,port={port}"))
+            .args(["-mon", "chardev=qmp,mode=control"])
+            .stdout(Stdio::piped());
+        Some(marked)
+    } else {
+        None
+    };
     let mut child = qemu
         .spawn()
         .with_context(|| format!("running {}", qemu.get_program().display()))?;
+    let log = marked.zip(child.stdout.take()).map(|(marked, out)| {
+        thread::spawn(move || forward(out, io::stdout(), KEYS_MARKER, &marked))
+    });
+    let status = wait_for_end(&mut child, elf);
+    // QEMU has ended, so its output has too, and the rest of the log comes
+    // before what this returns.
+    if let Some(log) = log {
+        let _ = log.join();
+    }
+    let status = status?;
+    match status.code().and_then(|code| u8::try_from(code).ok()) {
+        Some(TEST_SUCCESS) => Ok(false),
+        Some(TEST_SUCCESS_WITH_MORE) => Ok(true),
+        _ => bail!(
+            "{} failed: QEMU exited with {status}, and only {TEST_SUCCESS} and \
+             {TEST_SUCCESS_WITH_MORE} are passes",
+            elf.display()
+        ),
+    }
+}
+
+/// Waits until QEMU, running the test ELF `elf`, has exited, and kills it
+/// after [`TEST_TIMEOUT`].
+fn wait_for_end(child: &mut Child, elf: &Path) -> Result<ExitStatus> {
     let deadline = Instant::now() + TEST_TIMEOUT;
-    let status = loop {
+    loop {
         if let Some(status) = child.try_wait().context("waiting for QEMU")? {
-            break status;
+            return Ok(status);
         }
         if Instant::now() >= deadline {
             child.kill().context("killing QEMU")?;
@@ -150,15 +196,6 @@ fn boot_test(
             );
         }
         thread::sleep(Duration::from_millis(100));
-    };
-    match status.code().and_then(|code| u8::try_from(code).ok()) {
-        Some(TEST_SUCCESS) => Ok(false),
-        Some(TEST_SUCCESS_WITH_MORE) => Ok(true),
-        _ => bail!(
-            "{} failed: QEMU exited with {status}, and only {TEST_SUCCESS} and \
-             {TEST_SUCCESS_WITH_MORE} are passes",
-            elf.display()
-        ),
     }
 }
 
@@ -179,8 +216,8 @@ fn halt_test(arch: Arch, ramdisk: Option<&Path>, cpus: u32, tcg: bool, elf: &Pat
     // which has the marker there, may be on standard error.
     let (halted, halt) = mpsc::channel();
     let also = halted.clone();
-    thread::spawn(move || forward(out, io::stdout(), &halted));
-    thread::spawn(move || forward(err, io::stderr(), &also));
+    thread::spawn(move || forward(out, io::stdout(), HALT_MARKER, &halted));
+    thread::spawn(move || forward(err, io::stderr(), HALT_MARKER, &also));
     // A QEMU that exits drops the senders, so this returns then too.
     let busy = match halt.recv_timeout(TEST_TIMEOUT) {
         Ok(()) => {
@@ -207,8 +244,8 @@ fn halt_test(arch: Arch, ramdisk: Option<&Path>, cpus: u32, tcg: bool, elf: &Pat
 }
 
 /// Copies QEMU's output `from` to `to` line by line, and sends on
-/// `halted` once a line has [`HALT_MARKER`].
-fn forward(from: impl Read, mut to: impl Write, halted: &Sender<()>) {
+/// `marked` for each line that has `marker`.
+fn forward(from: impl Read, mut to: impl Write, marker: &str, marked: &Sender<()>) {
     for line in BufReader::new(from).split(b'\n') {
         let Ok(line) = line else {
             return;
@@ -217,10 +254,10 @@ fn forward(from: impl Read, mut to: impl Write, halted: &Sender<()>) {
         // dropped.
         let _ = writeln!(to, "{}", String::from_utf8_lossy(&line));
         if line
-            .windows(HALT_MARKER.len())
-            .any(|window| window == HALT_MARKER.as_bytes())
+            .windows(marker.len())
+            .any(|window| window == marker.as_bytes())
         {
-            let _ = halted.send(());
+            let _ = marked.send(());
         }
     }
 }

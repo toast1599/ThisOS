@@ -9,6 +9,7 @@ mod font;
 mod limine;
 mod lsblk;
 mod qemu;
+mod qmp;
 mod ramdisk;
 mod scope;
 mod stress;
