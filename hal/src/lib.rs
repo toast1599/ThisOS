@@ -1186,7 +1186,9 @@ pub trait TrapFrame: fmt::Display {
     /// Gives up the probe the running [`Cpu::catch`] runs: once the handler
     /// returns, the CPU carries on where that catch returns, even after a
     /// [`Trap::DoubleFault`]. Returns `false`, and changes nothing, when no
-    /// catch is running. It can't tell a trap the probe caused from one in
-    /// a handler that interrupted the probe, and gives up that handler too.
+    /// catch is running on this CPU or the trap came outside the probe's
+    /// own code: in another thread, in user code, or in a handler that
+    /// interrupted the probe. It can't tell a double fault in such a
+    /// handler from the probe's, and gives up that handler too.
     fn abandon(&mut self) -> bool;
 }

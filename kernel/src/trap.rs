@@ -59,8 +59,8 @@ fn handle(trap: Trap, frame: &mut <Arch as Platform>::TrapFrame, interrupted: St
                 timer::tick();
             }
             status::tick(interrupted);
-            // The probe's expected trap ends whatever thread it comes in,
-            // so the probe keeps its CPU until it does.
+            // Only a trap that comes in the probe ends it, so the probe
+            // keeps its CPU until one does.
             #[cfg(test)]
             if crate::testing::probing() {
                 return;

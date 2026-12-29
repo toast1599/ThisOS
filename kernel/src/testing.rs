@@ -52,7 +52,7 @@ const LIMIT: u64 = 10;
 static PROBING: AtomicUsize = AtomicUsize::new(NO_PROBE);
 
 /// Whether the running test's probe runs on this CPU. A tick there doesn't
-/// switch threads, since `caught` would end the thread it switched to.
+/// switch threads, since only a trap that comes in the probe can end it.
 pub(crate) fn probing() -> bool {
     PROBING.load(Ordering::Relaxed) == cpu::id()
 }
@@ -616,9 +616,9 @@ mod tests {
         log::info!("{probes} probes caught while the other CPUs trapped");
     }
 
-    // A tick that switched away from the probe would leave its trap to end
-    // the thread it switched to, which would then resume in the catch. A
-    // tick before the catch may run the thread, which then finds no probe.
+    // A tick that switched away from the probe would leave the trap that
+    // ends it to come in another thread, where it can't. A tick before the
+    // catch may run the thread, which then finds no probe.
     #[test_case]
     fn a_probe_keeps_its_cpu() {
         static RAN_IN_PROBE: AtomicBool = AtomicBool::new(false);
@@ -633,6 +633,30 @@ mod tests {
             "a thread ran on the probe's CPU while it spun"
         );
         thread::wait_for_exits();
+    }
+
+    // The breakpoint comes from the handler of a tick that interrupted the
+    // probe. Ending the catch there would skip the rest of that handler.
+    #[test_case]
+    fn a_trap_in_a_handler_doesnt_end_the_probe() {
+        static HANDLER_WENT_ON: AtomicBool = AtomicBool::new(false);
+        HANDLER_WENT_ON.store(false, Ordering::Relaxed);
+        super::expect_trap(
+            |trap| match trap {
+                Trap::Breakpoint => true,
+                Trap::Timer => {
+                    Arch::breakpoint();
+                    HANDLER_WENT_ON.store(true, Ordering::Relaxed);
+                    true
+                }
+                _ => false,
+            },
+            Probe::Spin,
+        );
+        assert!(
+            HANDLER_WENT_ON.load(Ordering::Relaxed),
+            "the tick's handler was given up along with the probe"
+        );
     }
 
     // Four tests, the last of which expects a panic, so it runs last.

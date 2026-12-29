@@ -291,7 +291,7 @@ impl thisos_hal::TrapFrame for TrapFrame {
     }
 
     fn raised_by_user(&self) -> bool {
-        self.cs & 3 == 3
+        self.taken_from_user()
             && matches!(self.vector, 0..32 | SYSCALL_VECTOR)
             && !matches!(self.vector, NMI | DOUBLE_FAULT | MACHINE_CHECK)
     }
@@ -319,6 +319,15 @@ impl thisos_hal::TrapFrame for TrapFrame {
 }
 
 impl TrapFrame {
+    pub(crate) fn is_double_fault(&self) -> bool {
+        self.vector == DOUBLE_FAULT
+    }
+
+    /// Whether the CPU was in ring 3 when it trapped.
+    pub(crate) fn taken_from_user(&self) -> bool {
+        self.cs & 3 == 3
+    }
+
     /// Makes `iretq` continue at `rip` with stack pointer `rsp`, in place of
     /// the trapped code, in the kernel's code segment. The CS a double fault
     /// saves is undefined, as its RIP is, and the trap gate loaded the

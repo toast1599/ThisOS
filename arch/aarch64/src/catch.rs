@@ -105,6 +105,7 @@ global_asm!(
 );
 
 unsafe extern "C" {
+    static thisos_catch: u8;
     static thisos_catch_landing: u8;
     static thisos_probe_read_only: u8;
     static thisos_probe_ret: u8;
@@ -193,13 +194,25 @@ fn address(byte: *const u8) -> u64 {
 }
 
 /// Sends `frame` to the running catch's landing. Returns `false` when no
-/// catch is running.
+/// catch is running, or when the trap came outside the probe.
 pub fn abandon(frame: &mut TrapFrame) -> bool {
-    if SAVED_SP.load(Ordering::Relaxed) == 0 {
+    if SAVED_SP.load(Ordering::Relaxed) == 0 || !in_probe(frame) {
         return false;
     }
     frame.resume_at(landing());
     true
+}
+
+/// Whether `frame` trapped in a probe: in the kernel, between `thisos_catch`
+/// and its landing, or at the target an execute probe calls. Only the
+/// thread that runs the catch can be there, on the stack the catch saved
+/// its registers on.
+fn in_probe(frame: &TrapFrame) -> bool {
+    let probes = address(&raw const thisos_catch)..landing();
+    let called = [Probe::ExecuteNoExecute, Probe::ExecuteUser]
+        .into_iter()
+        .any(|probe| target(probe) == Some(frame.ip()));
+    !frame.taken_from_el0() && (probes.contains(&frame.ip()) || called)
 }
 
 /// Whether `frame` will return to a catch's landing.

@@ -14,7 +14,7 @@ use x86_64::registers::control::{Cr4, Cr4Flags};
 
 use crate::paging::USER_SPACE;
 use crate::trap::TrapFrame;
-use crate::{X86_64, apic, percpu};
+use crate::{X86_64, apic, backtrace, percpu};
 
 // thisos_catch takes the probe's number in rdi and its target's address in
 // rsi. It returns only through thisos_catch_landing, where abandon sends a
@@ -127,6 +127,7 @@ global_asm!(
 static LANDED_ON_USER_GS: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" {
+    static thisos_catch: u8;
     static thisos_catch_landing: u8;
     static thisos_probe_read_only: u8;
     static thisos_probe_ret: u8;
@@ -239,14 +240,36 @@ fn address(byte: *const u8) -> u64 {
 }
 
 /// Sends `frame` to the running catch's landing. Returns `false` when no
-/// catch is running.
+/// catch is running, or when the trap came outside the probe.
 pub fn abandon(frame: &mut TrapFrame) -> bool {
     let rsp = percpu::this().saved_rsp.load(Ordering::Relaxed);
-    if rsp == 0 {
+    if rsp == 0 || !in_probe(frame, rsp) {
         return false;
     }
     frame.resume_at(landing(), rsp);
     true
+}
+
+/// Whether `frame` trapped in a probe: in the kernel, between `thisos_catch`
+/// and its landing, or at the target an execute probe calls. Only the
+/// thread that runs the catch can be there, on the stack the catch saved
+/// its registers on, at `saved_rsp`.
+///
+/// The CS and RIP a double fault saves are undefined, so for one this asks
+/// instead whether the catch's stack is the running thread's and the trap
+/// came on it or in its guard page. A handler that interrupted the probe
+/// passes that too.
+fn in_probe(frame: &TrapFrame, saved_rsp: u64) -> bool {
+    if frame.is_double_fault() {
+        let stack = backtrace::stack();
+        let guarded = stack.start - 4096..=stack.end;
+        return stack.contains(&saved_rsp) && guarded.contains(&frame.sp());
+    }
+    let probes = address(&raw const thisos_catch)..landing();
+    let called = [Probe::ExecuteNoExecute, Probe::ExecuteUser]
+        .into_iter()
+        .any(|probe| target(probe) == Some(frame.ip()));
+    !frame.taken_from_user() && (probes.contains(&frame.ip()) || called)
 }
 
 /// Whether `frame` will return to a catch's landing.

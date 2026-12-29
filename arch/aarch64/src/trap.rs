@@ -271,7 +271,7 @@ impl TrapFrame {
     }
 
     /// Whether the CPU took the trap from EL0, by any of its four entries.
-    fn taken_from_el0(&self) -> bool {
+    pub(crate) fn taken_from_el0(&self) -> bool {
         (EL0_SYNC..EL0_SYNC + 8).contains(&self.entry())
     }
 
