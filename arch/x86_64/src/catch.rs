@@ -12,7 +12,7 @@ use x86_64::VirtAddr;
 use x86_64::instructions::interrupts;
 use x86_64::registers::control::{Cr4, Cr4Flags};
 
-use crate::paging::USER_SPACE;
+use crate::paging::{self, USER_SPACE};
 use crate::trap::TrapFrame;
 use crate::{X86_64, apic, backtrace, percpu};
 
@@ -140,6 +140,12 @@ pub fn catch(probe: Probe) {
         0,
         "a catch is running already"
     );
+    if let Probe::ReadKernel(addr) = probe {
+        assert!(
+            paging::in_kernel_space(addr),
+            "ReadKernel({addr:#x}) is outside kernel_space()"
+        );
+    }
     let number: u64 = match probe {
         Probe::ReadGuardPage | Probe::ReadKernel(_) | Probe::ReadUser => 0,
         Probe::OverflowStack => 1,

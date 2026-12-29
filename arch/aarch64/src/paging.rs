@@ -605,6 +605,23 @@ pub(crate) const STACK_SIZE: usize = 64 << 10;
 /// `activate_kernel`.
 static STACKS: Once<Range<u64>> = Once::new();
 
+/// Where `map` maps, which `take` records for `in_kernel_space`.
+static KERNEL_SPACE: Once<Range<u64>> = Once::new();
+
+/// Whether `addr` is in `PageTables::kernel_space`; `false` before `take`.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "only catch calls it, which host tests don't build"
+    )
+)]
+pub(crate) fn in_kernel_space(addr: u64) -> bool {
+    KERNEL_SPACE
+        .get()
+        .is_some_and(|space| space.contains(&addr))
+}
+
 /// A kernel stack: whole pages of the stacks' window, mapped writable for
 /// one owner, with an unmapped page below. Only `map_stack` makes one, and
 /// `Stack::of_suspended` makes it again from the context that took it.
@@ -820,6 +837,7 @@ pub unsafe fn take(
     // none yet; the kernel never reaches one but through user copies, which
     // will clear PSTATE.PAN for it.
     unsafe { cpu::enable_pan() };
+    KERNEL_SPACE.init(kernel_space(space));
     Some(KernelPageTables {
         tables,
         space,
@@ -872,13 +890,18 @@ fn space_start(index: u64) -> u64 {
     UPPER_HALF + index * entry_size(0)
 }
 
+/// Where `map` maps in level 0 entry `space`: all of it above the stacks.
+fn kernel_space(space: u64) -> Range<u64> {
+    let start = space_start(space);
+    start + heap::SIZE + STACKS_SIZE..start + entry_size(0)
+}
+
 impl thisos_hal::PageTables for KernelPageTables {
     type AddressSpace<O: Deref<Target = [Frame]> + Send + Sync> = UserSpace<O>;
     type Stack = Stack;
 
     fn kernel_space(&self) -> Range<u64> {
-        let start = space_start(self.space);
-        start + heap::SIZE + STACKS_SIZE..start + entry_size(0)
+        kernel_space(self.space)
     }
 
     fn map(

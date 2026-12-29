@@ -163,7 +163,9 @@ pub enum Probe {
     ReadGuardPage,
     /// Reads the byte at the kernel address it holds again and again, which
     /// traps with [`Trap::PageFault`] on read there once the page is
-    /// unmapped and gone from this CPU's TLB.
+    /// unmapped and gone from this CPU's TLB. [`Cpu::catch`] panics when the
+    /// address is outside [`PageTables::kernel_space`]: a read elsewhere
+    /// could reach a device register or race a write.
     ReadKernel(u64),
     /// Pushes onto the kernel stack until it runs into the guard page, where
     /// the page fault's handler has no stack to run on, so it traps with

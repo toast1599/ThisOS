@@ -459,6 +459,16 @@ pub struct KernelPageTables {
 /// The stacks' window, which `take` records for `Stack::of_suspended`.
 static STACKS: Once<Range<u64>> = Once::new();
 
+/// Where `map` maps, which `take` records for `in_kernel_space`.
+static KERNEL_SPACE: Once<Range<u64>> = Once::new();
+
+/// Whether `addr` is in `PageTables::kernel_space`; `false` before `take`.
+pub(crate) fn in_kernel_space(addr: u64) -> bool {
+    KERNEL_SPACE
+        .get()
+        .is_some_and(|space| space.contains(&addr))
+}
+
 /// A kernel stack: whole pages of the stacks' window, mapped writable for
 /// one thread, with an unmapped page below. Only `map_stack` makes one, and
 /// `Stack::of_suspended` makes it again from the context that took it.
@@ -629,6 +639,7 @@ pub unsafe fn take(
     let heap_base = space_start(space);
     let stacks = STACKS.init(stack_window(space)).start;
     KERNEL_LEVEL_4.init(level_4);
+    KERNEL_SPACE.init(kernel_space(space));
     Some(KernelPageTables {
         tables,
         space,

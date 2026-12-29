@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use thisos_hal::{Cpu, Platform, Probe, TrapFrame as _};
 
-use crate::paging::USER_SPACE;
+use crate::paging::{self, USER_SPACE};
 use crate::trap::TrapFrame;
 use crate::{Aarch64, to_u64};
 
@@ -118,6 +118,12 @@ pub fn catch(probe: Probe) {
         0,
         "a catch is running already"
     );
+    if let Probe::ReadKernel(addr) = probe {
+        assert!(
+            paging::in_kernel_space(addr),
+            "ReadKernel({addr:#x}) is outside kernel_space()"
+        );
+    }
     let number: u64 = match probe {
         Probe::ReadGuardPage | Probe::ReadKernel(_) | Probe::ReadUser => 0,
         Probe::OverflowStack => 1,

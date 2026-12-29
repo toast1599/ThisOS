@@ -671,6 +671,16 @@ mod tests {
         assert!(unmap(page).is_none(), "{page:#x} unmapped twice");
     }
 
+    // Elsewhere the read could reach a device register, or memory that
+    // something else writes.
+    #[test_case]
+    const READING_OUTSIDE_KERNEL_SPACE_PANICS: testing::ExpectPanic = testing::ExpectPanic {
+        name: "thisos_kernel::paging::tests::reading_outside_kernel_space_panics",
+        run: || Arch::catch(Probe::ReadKernel(kernel_space().start - 1)),
+        message: "outside kernel_space()",
+        after: None,
+    };
+
     // CPU 1's probe reads the page until it faults, so its TLB holds the
     // page when CPU 0 unmaps it, and only a shootdown drops it there; without
     // one the probe reads on and the test times out.
