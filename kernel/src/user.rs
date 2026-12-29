@@ -1635,10 +1635,11 @@ mod tests {
         let (Ok(data), Ok(control), Ok(irq)) = cut else {
             panic!("cutting the i8042's ports and IRQ failed");
         };
+        let (data, control) = (Arc::new(data), Arc::new(control));
         let (client, driver) = channel::pair();
         let handles = vec![
-            (Object::Ports(Arc::new(data)), rights),
-            (Object::Ports(Arc::new(control)), rights),
+            (Object::Ports(data.clone()), rights),
+            (Object::Ports(control.clone()), rights),
             (Object::Interrupt(Arc::new(irq)), rights),
             (Object::Channel(Arc::new(driver)), ENDPOINT_RIGHTS),
         ];
@@ -1673,6 +1674,43 @@ mod tests {
             },
         );
         assert_eq!(end, End::Exited(0));
+        assert_keyboard_idle(&data, &control);
+    }
+
+    /// Fails unless the keyboard answers an echo, which it does only when it
+    /// isn't waiting for the second byte of a command. It takes any byte for
+    /// that one, the first that the next driver sends included. The driver
+    /// has ended, so nothing else reads the i8042's ports, `data` and
+    /// `control`.
+    #[cfg(target_arch = "x86_64")]
+    fn assert_keyboard_idle(data: &PortRange, control: &PortRange) {
+        use thisos_hal::PortWidth;
+
+        const OUTPUT_FULL: u32 = 1 << 0;
+        const INPUT_FULL: u32 = 1 << 1;
+        const ECHO: u8 = 0xee;
+        const ACK: u32 = 0xfa;
+        let wait_for = |bit, value| {
+            for _ in 0..1000 {
+                if control.read(0, PortWidth::U8).map(|status| status & bit) == Ok(value) {
+                    return;
+                }
+                thread::sleep(1);
+            }
+            panic!("the i8042's status bit {bit:#x} didn't become {value:#x}");
+        };
+        wait_for(INPUT_FULL, 0);
+        assert_eq!(data.write(0, PortWidth::U8, u64::from(ECHO)), Ok(()));
+        loop {
+            wait_for(OUTPUT_FULL, OUTPUT_FULL);
+            match data.read(0, PortWidth::U8) {
+                Ok(byte) if byte == u32::from(ECHO) => return,
+                Ok(ACK) => panic!("i8042 left the keyboard in the middle of a command"),
+                // A key's.
+                Ok(_) => {}
+                Err(e) => panic!("reading the i8042 failed: {e:?}"),
+            }
+        }
     }
 
     /// The endpoint serial starts with, carrying COM2's ports, an interrupt

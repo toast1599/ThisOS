@@ -109,7 +109,7 @@ fn serve(controller: &Controller, irq: &Irq, client: &Handle<Channel>) {
         if ready || !typed.is_empty() {
             match client.send(&typed, Vec::new()) {
                 Ok(()) | Err((Error::ShouldWait, _)) => {}
-                Err((Error::PeerClosed, _)) => return,
+                Err((Error::PeerClosed, _)) => break,
                 Err((e, _)) => panic!("sending the client what was typed failed: {e:?}"),
             }
             ready = false;
@@ -133,7 +133,7 @@ fn serve(controller: &Controller, irq: &Irq, client: &Handle<Channel>) {
             Err(e) => panic!("waiting for the keyboard or the client failed: {e:?}"),
         }
         if items[1].observed().contains(Signals::PEER_CLOSED) {
-            return;
+            break;
         }
         // Before the bytes are read, so that one that comes after the last
         // read raises the signal again.
@@ -142,6 +142,15 @@ fn serve(controller: &Controller, irq: &Irq, client: &Handle<Channel>) {
         {
             panic!("acknowledging the keyboard's interrupt failed: {e:?}");
         }
+    }
+    // A keyboard left between the two bytes about its lights takes the next
+    // driver's first byte for the second.
+    for _ in 0..POLLS {
+        controller.service(&mut decoder, &mut light, &mut typed);
+        if light.step == Step::Idle {
+            return;
+        }
+        sleep();
     }
 }
 
@@ -176,13 +185,23 @@ impl Controller {
         let config = self.receive()? & !off | CONFIG_MOUSE_OFF | CONFIG_TRANSLATE;
         self.configure(config)?;
         self.command(ENABLE_KEYBOARD)?;
-        self.send(START_SCANNING)?;
-        // Keys may already be coming in.
+        // Twice, since a keyboard that a driver left in the middle of a
+        // command takes the first for the byte it waits for.
+        for _ in 0..2 {
+            self.send(START_SCANNING)?;
+            self.receive_ack()?;
+        }
+        let config = config | CONFIG_KEYBOARD_IRQ;
+        self.configure(config)?;
+        Ok(config)
+    }
+
+    /// Reads up to the keyboard's [`ACK`]. Keys may already be coming in
+    /// before it.
+    fn receive_ack(&self) -> Result<(), Failed> {
         for _ in 0..POLLS {
             if self.receive()? == ACK {
-                let config = config | CONFIG_KEYBOARD_IRQ;
-                self.configure(config)?;
-                return Ok(config);
+                return Ok(());
             }
         }
         Err(Failed)
@@ -230,10 +249,7 @@ impl Controller {
             if self.status() & bit == value {
                 return Ok(());
             }
-            match thisos_rt::wait(&mut [], Some(POLL)) {
-                Err(Error::TimedOut) => {}
-                result => panic!("sleeping returned {result:?}"),
-            }
+            sleep();
         }
         Err(Failed)
     }
@@ -302,6 +318,14 @@ impl Light {
             Ok(()) => step,
             Err(Failed) => Step::Idle,
         };
+    }
+}
+
+/// Sleeps for [`POLL`].
+fn sleep() {
+    match thisos_rt::wait(&mut [], Some(POLL)) {
+        Err(Error::TimedOut) => {}
+        result => panic!("sleeping returned {result:?}"),
     }
 }
 
