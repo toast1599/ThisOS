@@ -5,12 +5,12 @@
 
 use core::marker::PhantomData;
 use core::ops::{Deref, Range};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use core::{ptr, slice};
 
 use thisos_frames::Frame;
 use thisos_hal::{MapError, MapErrorKind, Protection, Translation};
-use thisos_locks::{Lock, Rank};
+use thisos_locks::{Lock, Platform as _, Rank};
 use thisos_regions::{InsertError, Regions};
 use x86_64::VirtAddr;
 use x86_64::registers::control::{Cr4, Cr4Flags};
@@ -852,6 +852,7 @@ impl thisos_hal::PageTables for KernelPageTables {
             },
             kernel: self.tables.level_4,
             mappings: Lock::new(Rank::MAPPINGS, Regions::new()),
+            cpu: AtomicUsize::new(NO_CPU),
         })
     }
 
@@ -871,6 +872,31 @@ pub struct UserSpace<O> {
     /// frame of its object. Map and unmap change the tables only while
     /// they hold this lock.
     mappings: Lock<Regions<O>, LockPlatform>,
+    /// The CPU the space is used on, from its first activation on, or
+    /// [`NO_CPU`]. Only that CPU's TLB can hold the space's pages.
+    cpu: AtomicUsize,
+}
+
+/// What a space's `cpu` holds until its first activation.
+const NO_CPU: usize = usize::MAX;
+
+impl<O> UserSpace<O> {
+    /// Panics if the space is used on a CPU other than this one, whose TLB
+    /// may hold pages that `doing` gives back. The caller has cleared their
+    /// entries already, so a CPU that activates the space for the first
+    /// time after this can't load them.
+    fn assert_only_here(&self, doing: &str) {
+        // Orders the cleared entries before the load, against activate's
+        // exchange, which comes before its CPU can walk the tables: either
+        // this sees that CPU, or its walks see the entries cleared.
+        fence(Ordering::SeqCst);
+        let cpu = self.cpu.load(Ordering::Relaxed);
+        let here = LockPlatform::cpu();
+        assert!(
+            cpu == NO_CPU || cpu == here,
+            "CPU {here} {doing} an address space that CPU {cpu} uses"
+        );
+    }
 }
 
 impl<O: Deref<Target = [Frame]> + Send + Sync> thisos_hal::AddressSpace<O> for UserSpace<O> {
@@ -949,6 +975,7 @@ impl<O: Deref<Target = [Frame]> + Send + Sync> thisos_hal::AddressSpace<O> for U
                     .clear_leaf(Page::containing_address(VirtAddr::new(page)), flush)
             };
         }
+        self.assert_only_here("unmaps pages of");
         let Some((_, object)) = mappings.remove(addr) else {
             panic!("the mapping at {addr:#x} went missing");
         };
@@ -965,7 +992,8 @@ impl<O: Deref<Target = [Frame]> + Send + Sync> thisos_hal::AddressSpace<O> for U
             // user code reaches memory through them, and the object goes
             // back only after the pages are gone. User pages aren't global,
             // so loading CR3 to leave this space flushed them, and the TLB
-            // holds them only while it is active.
+            // holds them only while it is active. No other CPU's TLB holds
+            // them, or assert_only_here panics before the object goes back.
             let cleared = unsafe {
                 self.tables
                     .clear_leaf(Page::containing_address(VirtAddr::new(page)), flush)
@@ -975,6 +1003,7 @@ impl<O: Deref<Target = [Frame]> + Send + Sync> thisos_hal::AddressSpace<O> for U
                 "mapped page {page:#x} wasn't in the tables"
             );
         }
+        self.assert_only_here("unmaps pages of");
         Some(object)
     }
 
@@ -1022,18 +1051,30 @@ impl<O: Deref<Target = [Frame]> + Send + Sync> thisos_hal::AddressSpace<O> for U
     }
 
     fn activate(&self) {
+        let here = LockPlatform::cpu();
+        // SeqCst, pairing with assert_only_here's fence.
+        if let Err(cpu) =
+            self.cpu
+                .compare_exchange(NO_CPU, here, Ordering::SeqCst, Ordering::Relaxed)
+        {
+            assert!(
+                cpu == here,
+                "CPU {here} activates an address space that CPU {cpu} uses"
+            );
+        }
         // SAFETY: new_space copied the kernel's upper-half level 4 entries,
         // which never change after take.
         unsafe { load(self.tables.level_4) };
     }
 
     fn destroy(self, unmapped: &mut dyn FnMut(O), free: &mut dyn FnMut(Frame)) {
+        self.assert_only_here("destroys");
         if self.tables.active() {
             // SAFETY: The kernel's tables have the same upper half as this
             // space.
             unsafe { load(self.kernel) };
         }
-        // SAFETY: self is gone after this, CR3 doesn't point at its tables,
+        // SAFETY: self is gone after this, no CPU's CR3 points at its tables,
         // and every lower-half table in them came from new_table. The upper
         // half is the kernel's, and is left alone.
         unsafe {
@@ -1229,6 +1270,7 @@ pub fn write_return(phys_offset: VirtAddr, frame: &mut Frame) {
 
 #[cfg(test)]
 mod tests {
+    use std::string::String;
     use std::sync::Arc;
     use std::vec::Vec;
     use std::{thread, vec};
@@ -1538,6 +1580,59 @@ mod tests {
         space.activate();
         destroy(space, &mut memory, free);
         assert_eq!(cpu::level_4(), kernel.tables.level_4);
+    }
+
+    /// The message `f` panics with on another CPU, or `None` if it returns.
+    fn on_another_cpu(f: impl FnOnce() + Send) -> Option<String> {
+        thread::scope(|scope| {
+            let panic = scope.spawn(f).join().err()?;
+            let message = panic.downcast_ref::<String>().cloned();
+            Some(message.unwrap_or_default())
+        })
+    }
+
+    // The other CPU can't flush this one's TLB, which may hold the page.
+    #[test]
+    fn a_space_changes_only_on_the_cpu_that_uses_it() {
+        let mut memory = Memory::new();
+        let kernel = kernel(&mut memory);
+        let space = new_space(&kernel, &mut memory);
+        let object = memory.object(1);
+        let map = |object, alloc: &mut dyn FnMut() -> Option<Frame>| {
+            space
+                .map(0x40_0000, object, 0, 1, Protection::ReadOnly, alloc)
+                .is_ok()
+        };
+        assert!(map(object, &mut || memory.frames.alloc()));
+        // No TLB holds a page of a space that no CPU has used.
+        let mut unmapped = None;
+        assert_eq!(on_another_cpu(|| unmapped = space.unmap(0x40_0000)), None);
+        let Some(object) = unmapped else {
+            panic!("the mapping is gone");
+        };
+        assert!(map(object, &mut || memory.frames.alloc()));
+
+        space.activate();
+        kernel.activate();
+        let uses = |message: Option<String>| {
+            message.is_some_and(|m| m.contains("an address space that CPU"))
+        };
+        assert!(uses(on_another_cpu(|| space.activate())));
+        assert!(uses(on_another_cpu(|| drop(space.unmap(0x40_0000)))));
+        // Two pages under level 3 tables of their own, with no frame for
+        // the second's, so map takes the first back.
+        let object = memory.object(2);
+        assert!(uses(on_another_cpu(|| {
+            let last = (1 << 39) - 4096;
+            let mut frames = 2;
+            let _ = space.map(last, object, 0, 2, Protection::ReadOnly, &mut || {
+                frames -= 1;
+                (frames >= 0).then(|| memory.frames.alloc())?
+            });
+        })));
+        assert!(uses(on_another_cpu(|| {
+            space.destroy(&mut |_| {}, &mut |_| {});
+        })));
     }
 
     #[test]

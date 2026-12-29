@@ -1147,7 +1147,8 @@ impl<O: Deref<Target = [Frame]> + Send + Sync> thisos_hal::AddressSpace<O> for U
             // user code reaches memory through them, and the object goes
             // back only after the pages are gone. Every space uses ASID 0,
             // and switching spaces drops ASID 0's entries, so the TLB holds
-            // the page only while this space is active.
+            // the page only while this space is active. There is no other
+            // CPU to use it on (ADR 0006).
             let cleared = unsafe {
                 self.tables.clear_leaf(page, |page| {
                     if active {

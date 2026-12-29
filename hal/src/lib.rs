@@ -753,6 +753,12 @@ pub trait PageTables: Send {
 /// Its methods take `&self`, so that the threads sharing a space can
 /// switch to it without a lock; map and unmap take a lock of the space's
 /// own.
+///
+/// A space is used on one CPU for life: the first that
+/// [activates](AddressSpace::activate) it. Pages it unmaps leave only the
+/// calling CPU's TLB, so from then on an architecture that runs several
+/// CPUs panics when another one activates the space, unmaps from it, takes
+/// back a failed map's pages or destroys it.
 pub trait AddressSpace<O>: Send + Sync {
     /// The virtual addresses [`AddressSpace::map`] maps into: the lower
     /// half, apart from the first pages, which stay unmapped so that a
