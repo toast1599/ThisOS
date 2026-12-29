@@ -46,6 +46,7 @@ const DISABLE_KEYBOARD: u8 = 0xad;
 const ENABLE_KEYBOARD: u8 = 0xae;
 
 const SELF_TEST_PASSED: u8 = 0x55;
+const SELF_TEST_FAILED: u8 = 0xfc;
 
 const CONFIG_KEYBOARD_IRQ: u8 = 1 << 0;
 const CONFIG_MOUSE_IRQ: u8 = 1 << 1;
@@ -70,6 +71,9 @@ const RESEND: u8 = 0xfe;
 /// takes for any of it.
 const POLL: Duration = Duration::from_millis(10);
 const POLLS: usize = 100;
+
+/// How many times the driver sends a byte that the keyboard asks for again.
+const TRIES: usize = 3;
 
 /// How long the keyboard may take to answer a byte about its lights.
 const LIGHT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -172,14 +176,13 @@ impl Controller {
     /// its interrupt on and its scancodes in set 1, and has the keyboard
     /// send the keys pressed. Returns the controller's configuration.
     fn set_up(&self) -> Result<u8, Failed> {
-        // With both ports off, what is read next is the controller's.
-        self.command(DISABLE_KEYBOARD)?;
-        self.command(DISABLE_MOUSE)?;
-        self.drain()?;
+        self.quiet()?;
         self.command(SELF_TEST)?;
-        if self.receive()? != SELF_TEST_PASSED {
+        if self.receive_either(SELF_TEST_PASSED, SELF_TEST_FAILED)? == SELF_TEST_FAILED {
             return Err(Failed);
         }
+        // The self-test turns the ports back on in some controllers.
+        self.quiet()?;
         self.command(READ_CONFIG)?;
         let off = CONFIG_KEYBOARD_IRQ | CONFIG_MOUSE_IRQ | CONFIG_KEYBOARD_OFF;
         let config = self.receive()? & !off | CONFIG_MOUSE_OFF | CONFIG_TRANSLATE;
@@ -188,20 +191,41 @@ impl Controller {
         // Twice, since a keyboard that a driver left in the middle of a
         // command takes the first for the byte it waits for.
         for _ in 0..2 {
-            self.send(START_SCANNING)?;
-            self.receive_ack()?;
+            self.start_scanning()?;
         }
         let config = config | CONFIG_KEYBOARD_IRQ;
         self.configure(config)?;
         Ok(config)
     }
 
-    /// Reads up to the keyboard's [`ACK`]. Keys may already be coming in
-    /// before it.
-    fn receive_ack(&self) -> Result<(), Failed> {
-        for _ in 0..POLLS {
-            if self.receive()? == ACK {
+    /// Turns both ports off and drops the bytes that wait, so that what is
+    /// read next is the controller's, but for a key's byte that was already
+    /// on its way.
+    fn quiet(&self) -> Result<(), Failed> {
+        self.command(DISABLE_KEYBOARD)?;
+        self.command(DISABLE_MOUSE)?;
+        self.drain()
+    }
+
+    /// Sends [`START_SCANNING`] until the keyboard takes it, at most
+    /// [`TRIES`] times.
+    fn start_scanning(&self) -> Result<(), Failed> {
+        for _ in 0..TRIES {
+            self.send(START_SCANNING)?;
+            if self.receive_either(ACK, RESEND)? == ACK {
                 return Ok(());
+            }
+        }
+        Err(Failed)
+    }
+
+    /// Reads up to the first byte that is `a` or `b`, and returns it. Keys'
+    /// bytes may come in before it.
+    fn receive_either(&self, a: u8, b: u8) -> Result<u8, Failed> {
+        for _ in 0..POLLS {
+            let byte = self.receive()?;
+            if byte == a || byte == b {
+                return Ok(byte);
             }
         }
         Err(Failed)
