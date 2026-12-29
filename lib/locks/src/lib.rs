@@ -465,6 +465,7 @@ impl<T, P: Platform> Lock<T, P> {
             lock: self,
             inner: self.mutex.try_lock()?,
             listed: false,
+            not_send: PhantomData,
         })
     }
 
@@ -494,6 +495,7 @@ impl<T, P: Platform> Lock<T, P> {
             lock: self,
             inner: guard,
             listed: true,
+            not_send: PhantomData,
         }
     }
 
@@ -612,6 +614,10 @@ pub struct Guard<'a, T, P: Platform> {
     lock: &'a Lock<T, P>,
     inner: spin::MutexGuard<'a, T>,
     listed: bool,
+    /// Keeps the guard on the thread that took it, by making it neither
+    /// `Send` nor `Sync`: dropping it changes the held list of the CPU it
+    /// is dropped on, which has to be the list the lock is on.
+    not_send: PhantomData<*const ()>,
 }
 
 impl<T, P: Platform> Deref for Guard<'_, T, P> {
@@ -646,6 +652,18 @@ mod tests {
 
     use super::host::Host;
     use super::*;
+
+    // Doesn't compile if Guard is Send: `_` then fits both impls, and the
+    // compiler can't pick one.
+    const _: () = {
+        trait NotSend<A> {
+            fn check() {}
+        }
+        struct IfSend;
+        impl<T: ?Sized> NotSend<()> for T {}
+        impl<T: ?Sized + Send> NotSend<IfSend> for T {}
+        let _ = <Guard<'static, u32, Host> as NotSend<_>>::check;
+    };
 
     static TOLD: AtomicU64 = AtomicU64::new(0);
     static SPINNER: AtomicUsize = AtomicUsize::new(0);
