@@ -1,7 +1,7 @@
 //! The runtime every ThisOS program links: its entry point, its syscalls,
-//! [`Handle`], [`wait`], [`print!`] and [`println!`], its panic handler,
-//! and a heap behind `alloc`. A program names its main function with
-//! [`entry!`].
+//! [`Handle`], [`Mapping`], [`wait`], [`print!`] and [`println!`], its
+//! panic handler, and a heap behind `alloc`. A program names its main
+//! function with [`entry!`].
 
 #![no_std]
 
@@ -10,6 +10,7 @@ extern crate alloc;
 // Host tests run on std's allocator.
 #[cfg(not(test))]
 mod heap;
+mod mapping;
 
 #[cfg_attr(target_arch = "x86_64", path = "arch/x86_64.rs")]
 #[cfg_attr(target_arch = "aarch64", path = "arch/aarch64.rs")]
@@ -59,6 +60,7 @@ unsafe extern "Rust" {
 }
 
 pub use arch::{ELF_MACHINE, cycles, cycles_hz, exit};
+pub use mapping::{Mapping, ReadOnly, ReadWrite};
 
 /// The first Rust code, which the architecture's `_start` calls.
 #[cfg(not(test))]
@@ -829,16 +831,17 @@ fn syscall<const N: usize>(number: Syscall, args: [u64; N]) -> Result<u64, Error
     result(code, value)
 }
 
-/// Makes the map syscall with `args`, and returns its value. Unlike
-/// [`syscall`], the compiler may not move memory accesses across it, since
-/// it makes memory appear.
-#[cfg_attr(test, expect(dead_code, reason = "only the heap maps memory"))]
-fn map_syscall(args: [u64; 5]) -> Result<u64, Error> {
+/// Makes `number`, the map or unmap syscall, with `args`, and returns its
+/// value. Unlike [`syscall`], the compiler may not move memory accesses
+/// across it, since it makes memory appear or go.
+fn mapping_syscall<const N: usize>(number: Syscall, args: [u64; N]) -> Result<u64, Error> {
+    const { assert!(N <= 6, "a syscall takes at most six arguments") };
     let mut all = [0; 6];
-    all[..5].copy_from_slice(&args);
+    all[..N].copy_from_slice(&args);
     // SAFETY: Map only adds pages where none were mapped, so no memory
-    // Rust reaches changes.
-    let (code, value) = unsafe { arch::syscall_writes(Syscall::Map.number(), all) };
+    // Rust reaches changes. Only a Mapping unmaps, as it drops, and nothing
+    // reaches its pages without it.
+    let (code, value) = unsafe { arch::syscall_writes(number.number(), all) };
     result(code, value)
 }
 

@@ -87,12 +87,12 @@ pub unsafe fn syscall_reads(number: u64, args: [u64; 6]) -> (u64, u64) {
 }
 
 /// Makes syscall `number` with `args`, as [`syscall_nomem`] does, for a
-/// syscall that writes or maps memory.
+/// syscall that writes, maps or unmaps memory.
 ///
 /// # Safety
 ///
-/// The syscall must read and write only memory the caller holds, and map
-/// only where nothing is mapped.
+/// The syscall must read and write only memory the caller holds, map only
+/// where nothing is mapped, and unmap only memory nothing reaches again.
 pub unsafe fn syscall_writes(number: u64, args: [u64; 6]) -> (u64, u64) {
     let (code, value);
     // SAFETY: As in syscall_nomem, with the accesses the caller allows.

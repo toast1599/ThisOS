@@ -9,19 +9,12 @@
 use core::marker::PhantomData;
 
 use thisos_rt::{Error, Handle, Interrupt, Ports, Signals};
-
-/// A register that is only read, such as a status register.
-#[derive(Debug)]
-pub enum ReadOnly {}
+pub use thisos_rt::{ReadOnly, ReadWrite};
 
 /// A register that is only written, such as a transmit buffer that shares
 /// its port with a receive buffer.
 #[derive(Debug)]
 pub enum WriteOnly {}
-
-/// A register that is read and written.
-#[derive(Debug)]
-pub enum ReadWrite {}
 
 mod sealed {
     pub trait Sealed {}

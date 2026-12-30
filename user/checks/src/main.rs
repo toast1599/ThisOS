@@ -1,8 +1,9 @@
 //! Checks the process-building, memory-copy, send, receive, wait, port and
-//! interrupt syscalls from Rust, what they do and how they fail, and that
-//! the loader refuses a file past the ramdisk's end. A kernel test runs it
-//! as the kernel runs init, and a check that fails panics, which exits with
-//! status 101 after logging where. A normal boot never runs it.
+//! interrupt syscalls and `Mapping` from Rust, what they do and how they
+//! fail, and that the loader refuses a file past the ramdisk's end. A
+//! kernel test runs it as the kernel runs init, and a check that fails
+//! panics, which exits with status 101 after logging where. A normal boot
+//! never runs it.
 
 #![no_std]
 #![no_main]
@@ -15,8 +16,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use thisos_rt::{
-    Channel, Error, Handle, Memory, Process, ReceiveError, Resource, Rights, Signals, Start,
-    USER_SPACE_END,
+    Channel, Error, Handle, Mapping, Memory, Process, ReadOnly, ReadWrite, ReceiveError, Resource,
+    Rights, Signals, Start, USER_SPACE_END,
 };
 use thisos_ustar::BLOCK;
 
@@ -49,6 +50,7 @@ fn main(Start { handles, .. }: Start) -> u64 {
         panic!("the kernel started checks without three handles");
     };
     memory_copies();
+    mappings();
     the_ramdisk_is_read_only(&ramdisk.cast());
     the_loader_refuses_a_file_past_the_ramdisk();
     building_a_process();
@@ -114,6 +116,45 @@ fn memory_copies() {
     let (endpoint, _) = channel();
     let endpoint: Handle<Memory> = endpoint.into_unknown().cast();
     assert_eq!(endpoint.read(0, &mut [0]), Err(Error::WrongType));
+}
+
+fn mappings() {
+    let object = memory(8192);
+    let whole = ok(Mapping::<ReadWrite>::new(&object, 0, 8192));
+    // Mapped twice at once, the second time from its second page.
+    let second = ok(Mapping::<ReadOnly>::new(&object, 4096, 4096));
+    whole.write_u32(4096, 0x0403_0201);
+    whole.write_u8(4100, 5);
+    assert_eq!(second.read_u8(1), 2, "a byte of a u32");
+    assert_eq!(second.read_u64(0), 0x05_0403_0201, "a u32 and a byte");
+    whole.write_u64(8184, u64::MAX);
+    assert_eq!(second.read_u32(4092), u32::MAX, "the last 4 bytes");
+    let mut buf = [0; 5];
+    ok(object.read(4096, &mut buf));
+    assert_eq!(buf, [1, 2, 3, 4, 5], "what a mapping wrote");
+    ok(object.write(0, b"abcd"));
+    assert_eq!(whole.read_u32(0), u32::from_le_bytes(*b"abcd"));
+
+    let map = |offset, len| Mapping::<ReadOnly>::new(&object, offset, len).err();
+    assert_eq!(map(1, 4096), Some(Error::BadAddress), "from byte 1");
+    assert_eq!(map(0, 0), Some(Error::OutOfRange), "no bytes");
+    assert_eq!(map(4096, 8192), Some(Error::OutOfRange), "past the end");
+    let read_only = ok(object.duplicate(Rights::READ));
+    let writable = Mapping::<ReadWrite>::new(&read_only, 0, 4096).err();
+    assert_eq!(writable, Some(Error::AccessDenied), "a read-only handle");
+
+    // A mapping outlives its handles, and a dropped one is unmapped: until
+    // then W^X keeps the object from being mapped executable.
+    let process = ok(Handle::<Process>::create());
+    let execute = Rights::READ | Rights::EXECUTE;
+    let run = || process.map_into(&object, 0, 4096, CODE, execute);
+    assert_eq!(run(), Err(Error::Conflict), "code mapped writable");
+    drop(whole);
+    ok(run());
+    let writable = Mapping::<ReadWrite>::new(&object, 0, 4096).err();
+    assert_eq!(writable, Some(Error::Conflict), "writable code");
+    drop((process, object, read_only));
+    assert_eq!(second.read_u8(4), 5, "a mapping without a handle");
 }
 
 fn the_ramdisk_is_read_only(ramdisk: &Handle<Memory>) {

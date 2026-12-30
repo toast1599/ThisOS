@@ -53,7 +53,7 @@ unsafe impl Source for Objects {
         map_new(addr, len)?;
         let mapped = mapped + len;
         talc.source.mapped = mapped;
-        let base = base();
+        let base = crate::mapping::ptr_at(BASE);
         talc.source.end = match talc.source.end {
             // A failed claim, too small for talc's metadata, takes the
             // pages so far again on the next acquire.
@@ -81,23 +81,9 @@ fn map_new(addr: u64, len: usize) -> Result<(), ()> {
     let len = u64::try_from(len).map_err(|_| ())?;
     let handle = crate::syscall(Syscall::MemoryCreate, [len]).map_err(|_| ())?;
     let rights = u64::from(Rights::READ.union(Rights::WRITE).bits());
-    let mapped = crate::map_syscall([handle, 0, len, addr, rights]);
+    let mapped = crate::mapping_syscall(Syscall::Map, [handle, 0, len, addr, rights]);
     if let Err(e) = crate::syscall(Syscall::Close, [handle]) {
         panic!("closing the heap's memory object failed: {e:?}");
     }
     mapped.map(|_| ()).map_err(|_| ())
-}
-
-/// The heap's base, the one place the crate turns an integer into a
-/// pointer: memory it maps itself through the map syscall, which no Rust
-/// pointer reaches.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the heap's pages come from the map syscall, never from a Rust pointer"
-)]
-fn base() -> *mut u8 {
-    let Ok(base) = usize::try_from(BASE) else {
-        unreachable!("ThisOS's addresses are 64 bits");
-    };
-    core::ptr::with_exposed_provenance_mut(base)
 }
