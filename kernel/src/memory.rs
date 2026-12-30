@@ -2,72 +2,121 @@
 //! as handles and mappings ask. An object frees its frames when the last
 //! handle and mapping holding it go, and an address space holds a mapping
 //! until no page maps its frames, so no frame is freed while user code
-//! reaches it. No object is mapped writable and executable at once.
+//! reaches it. No object is mapped writable and executable at once. One
+//! object at a time may hold the framebuffer's lower part instead of frames.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ops::Deref;
 
 use thisos_abi::Error;
 use thisos_frames::Frame;
-use thisos_hal::{Platform, Protection};
+use thisos_hal::{FramebufferPages as _, Mappable, PageTables, Pages, Platform, Protection};
 use thisos_locks::Rank;
 use thisos_regions::Uses;
 
 use crate::Lock;
+use crate::framebuffer::Lower;
 use crate::{Arch, frames};
 
+/// The framebuffer pages the kernel's architecture grants.
+pub type FramebufferPages = <<Arch as Platform>::PageTables as PageTables>::FramebufferPages;
+
 pub struct MemoryObject {
-    frames: Vec<Frame>,
+    backing: Backing,
     /// Taken with interrupts on, and never by a trap handler: mapping and
     /// unmapping take it.
     uses: Lock<Uses>,
+}
+
+/// What an object's pages are.
+enum Backing {
+    /// Frames of its own, which it frees.
+    Ram(Vec<Frame>),
+    /// The framebuffer below the log, which it gives back.
+    Framebuffer(Lower),
 }
 
 impl MemoryObject {
     /// An object of `pages` zeroed frames. Fails with [`Error::NoMemory`]
     /// if the frames or the heap run short.
     pub fn new(pages: usize) -> Result<Self, Error> {
-        let mut object = Self {
-            frames: Vec::new(),
-            uses: Lock::new(Rank::USES, Uses::default()),
-        };
-        object
-            .frames
+        let mut frames = Vec::new();
+        frames
             .try_reserve_exact(pages)
             .map_err(|_| Error::NoMemory)?;
+        let mut object = Self::with(Backing::Ram(frames));
         for _ in 0..pages {
             // Dropping the object frees the frames taken so far.
             let mut frame = frames::alloc().ok_or(Error::NoMemory)?;
             Arch::fill_frame(&mut frame, 0, &[]);
-            object.frames.push(frame);
+            if let Backing::Ram(frames) = &mut object.backing {
+                frames.push(frame);
+            }
         }
         Ok(object)
     }
 
+    /// The object that holds `lower`.
+    pub fn framebuffer(lower: Lower) -> Self {
+        Self::with(Backing::Framebuffer(lower))
+    }
+
+    fn with(backing: Backing) -> Self {
+        Self {
+            backing,
+            uses: Lock::new(Rank::USES, Uses::default()),
+        }
+    }
+
     pub fn pages(&self) -> usize {
-        self.frames.len()
+        match &self.backing {
+            Backing::Ram(frames) => frames.len(),
+            Backing::Framebuffer(lower) => lower.pages.count(),
+        }
+    }
+
+    /// The framebuffer part the object holds, or `None` for one of RAM.
+    pub fn lower(&self) -> Option<&Lower> {
+        match &self.backing {
+            Backing::Ram(_) => None,
+            Backing::Framebuffer(lower) => Some(lower),
+        }
+    }
+
+    /// The frames, or [`Error::WrongType`] for the framebuffer's object,
+    /// which has none for the kernel to copy through.
+    fn frames(&self) -> Result<&[Frame], Error> {
+        match &self.backing {
+            Backing::Ram(frames) => Ok(frames),
+            Backing::Framebuffer(_) => Err(Error::WrongType),
+        }
     }
 
     /// The frames, to fill before anything shares or maps the object.
+    /// Panics for the framebuffer's object.
     pub fn frames_mut(&mut self) -> &mut [Frame] {
-        &mut self.frames
+        match &mut self.backing {
+            Backing::Ram(frames) => frames,
+            Backing::Framebuffer(_) => panic!("the framebuffer's object has no frames"),
+        }
     }
 
     /// Copies out the object's `len` bytes from `offset`, a page or less at
     /// a time: hands `out` each piece and its offset from `offset`, and
     /// returns `false` at the first piece `out` refuses. Fails with
-    /// [`Error::OutOfRange`] if the bytes run past the object's end.
+    /// [`Error::OutOfRange`] if the bytes run past the object's end, or
+    /// [`Error::WrongType`] for the framebuffer's object.
     pub fn read(
         &self,
         offset: usize,
         len: usize,
         mut out: impl FnMut(usize, &[u8]) -> bool,
     ) -> Result<bool, Error> {
+        let frames = self.frames()?;
         let mut buf = [0; 4096];
         for (frame, at, done, piece) in self.pieces(offset, len)? {
             let buf = &mut buf[..piece];
-            Arch::read_frame(&self.frames[frame], at, buf);
+            Arch::read_frame(&frames[frame], at, buf);
             if !out(done, buf) {
                 return Ok(false);
             }
@@ -80,7 +129,8 @@ impl MemoryObject {
     /// and returns how many of its first bytes it wrote. The copy stops
     /// with `false` at the first piece `fill` writes only part of, with
     /// the bytes before that part's end written. Fails with
-    /// [`Error::OutOfRange`] if the bytes run past the object's end, or
+    /// [`Error::OutOfRange`] if the bytes run past the object's end,
+    /// [`Error::WrongType`] for the framebuffer's object, or
     /// [`Error::Conflict`] while the object is mapped executable; no
     /// executable mapping starts until it is done. Holds no lock while it
     /// copies.
@@ -90,6 +140,7 @@ impl MemoryObject {
         len: usize,
         mut fill: impl FnMut(usize, &mut [u8]) -> usize,
     ) -> Result<bool, Error> {
+        let frames = self.frames()?;
         let pieces = self.pieces(offset, len)?;
         self.uses.lock().start_write()?;
         let mut buf = [0; 4096];
@@ -97,7 +148,7 @@ impl MemoryObject {
         for (frame, at, done, piece) in pieces {
             let buf = &mut buf[..piece];
             let wrote = fill(done, buf);
-            Arch::write_frame(&self.frames[frame], at, &buf[..wrote]);
+            Arch::write_frame(&frames[frame], at, &buf[..wrote]);
             if wrote < piece {
                 filled = false;
                 break;
@@ -118,7 +169,7 @@ impl MemoryObject {
     ) -> Result<impl Iterator<Item = (usize, usize, usize, usize)>, Error> {
         if offset
             .checked_add(len)
-            .is_none_or(|end| end > 4096 * self.frames.len())
+            .is_none_or(|end| end > 4096 * self.pages())
         {
             return Err(Error::OutOfRange);
         }
@@ -138,8 +189,11 @@ impl MemoryObject {
 
 impl Drop for MemoryObject {
     fn drop(&mut self) {
-        for frame in self.frames.drain(..) {
-            frames::free(frame);
+        // The framebuffer's part gives itself back as it drops.
+        if let Backing::Ram(frames) = &mut self.backing {
+            for frame in frames.drain(..) {
+                frames::free(frame);
+            }
         }
     }
 }
@@ -167,11 +221,23 @@ impl Drop for Mapping {
     }
 }
 
-impl Deref for Mapping {
-    type Target = [Frame];
+impl Mappable<FramebufferPages> for Mapping {
+    fn pages(&self) -> Pages<'_, FramebufferPages> {
+        match &self.object.backing {
+            Backing::Ram(frames) => Pages::Ram(frames),
+            Backing::Framebuffer(lower) => Pages::Framebuffer(&lower.pages),
+        }
+    }
+}
 
-    fn deref(&self) -> &[Frame] {
-        &self.object.frames
+#[cfg(test)]
+impl Mapping {
+    /// The object's frames. Panics for the framebuffer's object.
+    pub fn frames(&self) -> &[Frame] {
+        match self.object.frames() {
+            Ok(frames) => frames,
+            Err(e) => panic!("no frames: {e:?}"),
+        }
     }
 }
 
@@ -191,7 +257,7 @@ mod tests {
             panic!("a read-only mapping conflicted");
         };
         drop(object);
-        assert_eq!(mapping.len(), 3);
+        assert_eq!(mapping.frames().len(), 3);
         assert_eq!(frames::free_frames(), before - 3);
         drop(mapping);
         assert_eq!(frames::free_frames(), before);

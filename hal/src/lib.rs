@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use core::fmt;
-use core::ops::{Deref, Range};
+use core::ops::Range;
 
 use thisos_frames::Frame;
 
@@ -92,6 +92,36 @@ pub trait Pixels: Send + Sync {
     /// it, in one 8-byte store. Panics unless `index` is even and both
     /// pixels are in range.
     fn store_pair(&self, index: usize, pixels: u64);
+}
+
+/// Whole pages of the [`Framebuffer`], for user code to map. Only the
+/// architecture makes one, through [`Platform::framebuffer_pages`], so that
+/// the kernel can't name any other device memory. They aren't [`Frame`]s:
+/// the frame allocator never had them.
+pub trait FramebufferPages: Send + Sync {
+    /// Where the first page starts, in bytes from the first pixel.
+    fn start(&self) -> usize;
+
+    /// How many pages there are, at least one.
+    fn count(&self) -> usize;
+}
+
+/// The pages of an object an [`AddressSpace`] maps, where `F` is the
+/// architecture's [`FramebufferPages`].
+#[derive(Debug)]
+pub enum Pages<'a, F> {
+    /// RAM from the frame allocator.
+    Ram(&'a [Frame]),
+    /// Part of the framebuffer, which is mapped with the memory type of the
+    /// kernel's own mapping of it.
+    Framebuffer(&'a F),
+}
+
+/// What an [`AddressSpace`] maps. Its pages must stay the same ones for as
+/// long as the space holds it.
+pub trait Mappable<F> {
+    /// The object's pages.
+    fn pages(&self) -> Pages<'_, F>;
 }
 
 /// The byte order of a framebuffer pixel. The fourth byte is unused.
@@ -503,6 +533,13 @@ pub trait Platform {
     /// at most once, and `None` when there is no framebuffer.
     fn status_framebuffer() -> Option<Framebuffer<Self::Pixels>>;
 
+    /// The whole pages of the framebuffer from the first page boundary at or
+    /// after `from`, in bytes from the first pixel. `None` when there are
+    /// none, there is no framebuffer, or the architecture doesn't let user
+    /// code map it.
+    fn framebuffer_pages(from: usize)
+    -> Option<<Self::PageTables as PageTables>::FramebufferPages>;
+
     /// The kernel heap's counters. It takes the heap's lock, so trap
     /// handlers never call it.
     fn heap_stats() -> HeapStats;
@@ -658,8 +695,11 @@ pub trait Platform {
 /// The kernel's own page tables: the upper half every address space
 /// shares, with nothing mapped in the lower half. Pages are 4 KiB.
 pub trait PageTables: Send {
+    /// Pages of the framebuffer, as a user address space maps them.
+    type FramebufferPages: FramebufferPages;
+
     /// A user address space whose mappings each hold an `O`.
-    type AddressSpace<O: Deref<Target = [Frame]> + Send + Sync>: AddressSpace<O>;
+    type AddressSpace<O: Mappable<Self::FramebufferPages> + Send + Sync>: AddressSpace<O>;
 
     /// A kernel stack that [`PageTables::map_stack`] mapped, which nothing
     /// else makes: neither `Clone` nor constructible outside the
@@ -735,7 +775,7 @@ pub trait PageTables: Send {
     /// A new address space with nothing in its lower half, sharing this
     /// upper half, with its first table from `alloc`. `None` if `alloc` has
     /// no frame.
-    fn new_space<O: Deref<Target = [Frame]> + Send + Sync>(
+    fn new_space<O: Mappable<Self::FramebufferPages> + Send + Sync>(
         &self,
         alloc: &mut dyn FnMut() -> Option<Frame>,
     ) -> Option<Self::AddressSpace<O>>;
@@ -746,8 +786,8 @@ pub trait PageTables: Send {
 }
 
 /// A user address space: a lower half of its own, and the upper half of
-/// the kernel's [`PageTables`]. Each mapping holds an `O`, whose frames it
-/// maps, and hands it back only once no page maps them, so frames can't be
+/// the kernel's [`PageTables`]. Each mapping holds an `O`, whose pages it
+/// maps, and hands it back only once nothing maps them, so frames can't be
 /// freed while user code reaches them. Mappings never overlap. Dropping a
 /// space without [`AddressSpace::destroy`] leaks its tables and the `O`s,
 /// as dropping a [`Frame`] does.
@@ -770,7 +810,7 @@ pub trait AddressSpace<O>: Send + Sync {
     fn user_space(&self) -> Range<u64>;
 
     /// Maps `pages` pages from `addr` for user code, with `protection`, to
-    /// `object`'s frames from index `first` on. New tables on the way come
+    /// `object`'s pages from index `first` on. New tables on the way come
     /// from `alloc`. The space holds `object` until [`AddressSpace::unmap`]
     /// or [`AddressSpace::destroy`]. On failure nothing is mapped, and the
     /// error hands `object` back.
@@ -796,8 +836,9 @@ pub trait AddressSpace<O>: Send + Sync {
     /// frame through the kernel's own mapping, so the kernel never reaches
     /// user pages. The space need not be the one the CPU uses. The bytes
     /// must end inside `addr`'s page; a caller splits a longer copy.
-    /// Returns `false`, copying nothing, unless the page is mapped for user
-    /// code. Panics if the bytes cross a page.
+    /// Returns `false`, copying nothing, unless the page is RAM mapped for
+    /// user code: the kernel may have no mapping of the framebuffer's pages
+    /// to copy through. Panics if the bytes cross a page.
     ///
     /// The page stays mapped until the copy is done: an
     /// [`unmap`](Self::unmap) on another CPU waits for it. User code there
@@ -808,7 +849,7 @@ pub trait AddressSpace<O>: Send + Sync {
     /// Copies `buf` to `addr` in this space, as
     /// [`copy_from_user`](Self::copy_from_user) copies the other way, and
     /// panics as it does. Returns `false`, copying nothing, unless the page
-    /// is mapped writable for user code.
+    /// is RAM mapped writable for user code.
     fn copy_to_user(&self, addr: u64, buf: &[u8]) -> bool;
 
     /// Makes the CPU use this space.

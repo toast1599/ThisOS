@@ -4,18 +4,21 @@
 //! one atomic operation on one entry.
 
 use core::marker::PhantomData;
-use core::ops::{Deref, Range};
+use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use core::{ptr, slice};
 
 use thisos_frames::Frame;
-use thisos_hal::{MapError, MapErrorKind, Protection, Translation};
+use thisos_hal::{
+    FramebufferPages as _, MapError, MapErrorKind, Mappable, Pages, Protection, Translation,
+};
 use thisos_locks::{Lock, Platform as _, Rank};
 use thisos_regions::{InsertError, Regions};
 use x86_64::VirtAddr;
 use x86_64::registers::control::{Cr4, Cr4Flags};
 use x86_64::structures::paging::{Page, PageTableIndex, Size4KiB};
 
+use crate::framebuffer::FramebufferPages;
 use crate::heap::{self, Heap};
 use crate::once::Once;
 
@@ -29,6 +32,9 @@ pub const PCD: u64 = 1 << 4;
 pub const PS_OR_PAT: u64 = 1 << 7;
 /// In a leaf: kept in the TLB when CR3 changes, with CR4.PGE on.
 pub const GLOBAL: u64 = 1 << 8;
+/// In a user leaf, a bit the CPU ignores: the page is the framebuffer's, so
+/// the physical-memory mapping may not map it.
+const FRAMEBUFFER: u64 = 1 << 9;
 pub const NO_EXECUTE: u64 = 1 << 63;
 pub const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 
@@ -676,7 +682,8 @@ fn kernel_space(space: PageTableIndex) -> Range<u64> {
 }
 
 impl thisos_hal::PageTables for KernelPageTables {
-    type AddressSpace<O: Deref<Target = [Frame]> + Send + Sync> = UserSpace<O>;
+    type FramebufferPages = FramebufferPages;
+    type AddressSpace<O: Mappable<FramebufferPages> + Send + Sync> = UserSpace<O>;
     type Stack = Stack;
 
     fn kernel_space(&self) -> Range<u64> {
@@ -846,7 +853,7 @@ impl thisos_hal::PageTables for KernelPageTables {
             .any(|i| self.tables.entry(self.tables.level_4, i).load() & PRESENT != 0)
     }
 
-    fn new_space<O: Deref<Target = [Frame]> + Send + Sync>(
+    fn new_space<O: Mappable<FramebufferPages> + Send + Sync>(
         &self,
         alloc: &mut dyn FnMut() -> Option<Frame>,
     ) -> Option<UserSpace<O>> {
@@ -908,9 +915,22 @@ impl<O> UserSpace<O> {
             "CPU {here} {doing} an address space that CPU {cpu} uses"
         );
     }
+
+    /// Where the bytes at `addr` are in RAM, and whether user code may write
+    /// them, or `None` unless `addr` is mapped to RAM for user code.
+    fn user_ram(&self, addr: u64) -> Option<(u64, bool)> {
+        let translation = self.tables.translate(addr)?;
+        if !translation.user || !USER_SPACE.contains(&addr) {
+            return None;
+        }
+        let leaf = self
+            .tables
+            .leaf(Page::containing_address(VirtAddr::new(addr)))?;
+        (leaf.load() & FRAMEBUFFER == 0).then_some((translation.phys, translation.writable))
+    }
 }
 
-impl<O: Deref<Target = [Frame]> + Send + Sync> thisos_hal::AddressSpace<O> for UserSpace<O> {
+impl<O: Mappable<FramebufferPages> + Send + Sync> thisos_hal::AddressSpace<O> for UserSpace<O> {
     fn user_space(&self) -> Range<u64> {
         USER_SPACE
     }
@@ -936,9 +956,11 @@ impl<O: Deref<Target = [Frame]> + Send + Sync> thisos_hal::AddressSpace<O> for U
             .and_then(|pages| pages.checked_mul(4096))
             .and_then(|len| addr.checked_add(len))
             .filter(|&end| end <= USER_SPACE.end);
-        let in_object = first
-            .checked_add(pages)
-            .is_some_and(|last| last <= object.len());
+        let len = match object.pages() {
+            Pages::Ram(frames) => frames.len(),
+            Pages::Framebuffer(pages) => pages.count(),
+        };
+        let in_object = first.checked_add(pages).is_some_and(|last| last <= len);
         let Some(end) = end.filter(|_| pages > 0 && in_object) else {
             return fail(MapErrorKind::OutOfRange, object);
         };
@@ -955,18 +977,24 @@ impl<O: Deref<Target = [Frame]> + Send + Sync> thisos_hal::AddressSpace<O> for U
             Err((InsertError::NoMemory, object)) => return fail(MapErrorKind::NoMemory, object),
         };
         let mut done = addr;
-        let mapped = object[first..first + pages].iter().try_for_each(|frame| {
+        let mapped = (first..first + pages).try_for_each(|index| {
             let page = Page::containing_address(VirtAddr::new(done));
+            let (phys, kind) = match object.pages() {
+                Pages::Ram(frames) => (frames[index].start(), 0),
+                Pages::Framebuffer(pages) => (pages.phys(index), FRAMEBUFFER | pages.memory_type()),
+            };
             // Tables let everything through; each leaf says what it allows.
             // SAFETY: The mapping now holds the object, which holds the
             // frame, until unmap or destroy clears the page. The kernel
             // reaches user pages' frames only in the user copies, which
-            // hold no reference afterwards.
+            // hold no reference afterwards. A framebuffer page is never
+            // allocated or freed, the kernel makes no reference into it,
+            // and this maps it with the kernel mapping's memory type.
             unsafe {
                 self.tables.map_leaf(
                     page,
-                    frame.start(),
-                    USER | flags,
+                    phys,
+                    USER | flags | kind,
                     USER | WRITABLE,
                     flush,
                     alloc,
@@ -1027,19 +1055,16 @@ impl<O: Deref<Target = [Frame]> + Send + Sync> thisos_hal::AddressSpace<O> for U
         // Unmap clears pages only under it, so the page stays mapped, and
         // its frame the object's, until the copy is done.
         let _mappings = self.mappings.lock();
-        let Some(translation) = self.tables.translate(addr) else {
+        let Some((phys, _)) = self.user_ram(addr) else {
             return false;
         };
-        if !translation.user || !USER_SPACE.contains(&addr) {
-            return false;
-        }
         // A physical address, reached through the physical-memory mapping.
-        let source = (self.tables.phys_offset + translation.phys).as_ptr::<u8>();
+        let source = (self.tables.phys_offset + phys).as_ptr::<u8>();
         // SAFETY: buf's bytes stay inside the page at addr, which the assert
         // checks, and so do the words that hold them, since pages are
-        // aligned. The page is mapped for user code, so its frame is RAM
-        // that the physical-memory mapping maps, and it stays mapped while
-        // the lock is held. The kernel holds no reference into user pages.
+        // aligned. user_ram found the page's frame is RAM, which the
+        // physical-memory mapping maps, and it stays mapped while the lock
+        // is held. The kernel holds no reference into user pages.
         unsafe { load_words(source, buf) };
         true
     }
@@ -1048,14 +1073,11 @@ impl<O: Deref<Target = [Frame]> + Send + Sync> thisos_hal::AddressSpace<O> for U
         assert_in_page(addr, buf.len());
         // As in copy_from_user.
         let _mappings = self.mappings.lock();
-        let Some(translation) = self.tables.translate(addr) else {
+        let Some((phys, true)) = self.user_ram(addr) else {
             return false;
         };
-        if !translation.user || !translation.writable || !USER_SPACE.contains(&addr) {
-            return false;
-        }
         // A physical address, reached through the physical-memory mapping.
-        let target = (self.tables.phys_offset + translation.phys).as_mut_ptr::<u8>();
+        let target = (self.tables.phys_offset + phys).as_mut_ptr::<u8>();
         // SAFETY: As in copy_from_user.
         unsafe { store_words(buf, target) };
         true
@@ -1281,6 +1303,7 @@ pub fn write_return(phys_offset: VirtAddr, frame: &mut Frame) {
 
 #[cfg(test)]
 mod tests {
+    use core::ops::Deref;
     use std::string::String;
     use std::sync::Arc;
     use std::vec::Vec;
@@ -1290,6 +1313,7 @@ mod tests {
     use thisos_hal::{AddressSpace as _, PageTables as _};
 
     use super::*;
+    use crate::framebuffer::tests::pages_at;
 
     /// The CPU as the tables see it, faked per test thread: CR3 starts at
     /// 0, which no table is at, and the TLB is a list of flushed pages.
@@ -1401,6 +1425,12 @@ mod tests {
 
         fn deref(&self) -> &[Frame] {
             &self.0
+        }
+    }
+
+    impl Mappable<FramebufferPages> for Object {
+        fn pages(&self) -> Pages<'_, FramebufferPages> {
+            Pages::Ram(&self.0)
         }
     }
 
@@ -1522,6 +1552,76 @@ mod tests {
             "flushed an inactive space's pages"
         );
         destroy(space, &mut memory, free);
+    }
+
+    /// What a test maps: RAM, or two framebuffer pages.
+    enum Screen {
+        Ram(Object),
+        Framebuffer(FramebufferPages),
+    }
+
+    impl Mappable<FramebufferPages> for Screen {
+        fn pages(&self) -> Pages<'_, FramebufferPages> {
+            match self {
+                Screen::Ram(object) => object.pages(),
+                Screen::Framebuffer(pages) => Pages::Framebuffer(pages),
+            }
+        }
+    }
+
+    // The addresses are far outside the test's physical memory, so a copy
+    // through the physical-memory mapping would fault, and Miri reports it.
+    #[test]
+    fn framebuffer_pages_keep_their_memory_type_and_take_no_copies() {
+        const PHYS: u64 = 0x80_0000_0000;
+        let mut memory = Memory::new();
+        let kernel = kernel(&mut memory);
+        let free = memory.frames.free_frames();
+        let Some(space) = kernel.new_space(&mut || memory.frames.alloc()) else {
+            panic!("no frame for a level 4 table");
+        };
+        let space: UserSpace<Screen> = space;
+        let ram = Screen::Ram(memory.object(1));
+        let mut alloc = || memory.frames.alloc();
+        let rw = Protection::ReadWrite;
+        let pages = || Screen::Framebuffer(pages_at(PHYS, 2));
+        assert!(space.map(0x40_0000, ram, 0, 1, rw, &mut alloc).is_ok());
+        assert!(space.map(0x40_1000, pages(), 1, 1, rw, &mut alloc).is_ok());
+        let past_end = space.map(0x40_2000, pages(), 1, 2, rw, &mut alloc);
+        assert!(past_end.is_err_and(|e| e.kind == MapErrorKind::OutOfRange));
+
+        let leaf = |addr| {
+            let Some(leaf) = space.tables.leaf(page(addr)) else {
+                panic!("{addr:#x} isn't mapped");
+            };
+            leaf.load()
+        };
+        let types = PWT | PCD | PS_OR_PAT;
+        assert_eq!(leaf(0x40_0000) & types, 0);
+        assert_eq!(leaf(0x40_1000) & types, PWT);
+        assert_eq!(leaf(0x40_1000) & ADDRESS, PHYS + 4096);
+        assert_ne!(leaf(0x40_1000) & NO_EXECUTE, 0);
+
+        let mut buf = [0; 2];
+        assert!(space.copy_to_user(0x40_0000, b"ab"));
+        assert!(space.copy_from_user(0x40_0000, &mut buf));
+        assert_eq!(&buf, b"ab");
+        assert!(!space.copy_to_user(0x40_1000, b"cd"));
+        assert!(!space.copy_from_user(0x40_1000, &mut buf));
+        assert_eq!(&buf, b"ab");
+
+        assert!(space.unmap(0x40_1000).is_some());
+        assert_eq!(space.translate(0x40_1000), None);
+        let mut objects = Vec::new();
+        space.destroy(&mut |object| objects.push(object), &mut |frame| {
+            memory.frames.free(frame);
+        });
+        for object in objects {
+            if let Screen::Ram(object) = object {
+                memory.free_object(object);
+            }
+        }
+        assert_eq!(memory.frames.free_frames(), free);
     }
 
     #[test]

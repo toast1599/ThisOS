@@ -227,7 +227,8 @@ numbered! {
         /// of the handle in its first argument, which needs [`Rights::READ`],
         /// from the byte offset in its second, to the address in its third.
         /// Offset and length may be any bytes in the object. Fails with
-        /// [`Error::BadHandle`], [`Error::WrongType`], [`Error::AccessDenied`],
+        /// [`Error::BadHandle`], [`Error::WrongType`], which a framebuffer
+        /// object gives too, [`Error::AccessDenied`],
         /// with [`Error::OutOfRange`] for a range past the object's end, or
         /// with [`Error::BadAddress`], having written the pages before the bad
         /// one.
@@ -236,7 +237,8 @@ numbered! {
         /// third into the memory object of the handle in its first argument,
         /// which needs [`Rights::WRITE`], from the byte offset in its second.
         /// Offset and length may be any bytes in the object. Fails with
-        /// [`Error::BadHandle`], [`Error::WrongType`], [`Error::AccessDenied`],
+        /// [`Error::BadHandle`], [`Error::WrongType`], which a framebuffer
+        /// object gives too, [`Error::AccessDenied`],
         /// with [`Error::OutOfRange`] for a range past the object's end, with
         /// [`Error::Conflict`] while the object is mapped executable anywhere,
         /// so that writing can't get around W^X, or with
@@ -298,6 +300,26 @@ numbered! {
         /// Fails with [`Error::BadHandle`], [`Error::WrongType`] or
         /// [`Error::AccessDenied`].
         InterruptAck = 22,
+        /// Makes a memory object of the framebuffer's pages below the
+        /// kernel's log, cut from the root resource of the handle in its first
+        /// argument, which needs [`Rights::WRITE`], with the [`Rights`] in its
+        /// second, which must be ones that handle has. Its value is a handle to
+        /// the object, which maps as any memory object does. The log keeps to
+        /// the rows above while a handle or mapping holds the object, and
+        /// takes the whole screen back after. Fails with
+        /// [`Error::BadHandle`], [`Error::WrongType`], [`Error::BadRights`],
+        /// with [`Error::AccessDenied`] if the handle lacks
+        /// [`Rights::WRITE`] or there is no framebuffer that the root resource
+        /// grants, with [`Error::Conflict`] while another object holds the
+        /// framebuffer, [`Error::NoHandles`] or [`Error::NoMemory`].
+        FramebufferCreate = 23,
+        /// Writes the [`FramebufferInfo`] of the framebuffer object of the
+        /// handle in its first argument, which needs [`Rights::READ`], to the
+        /// address in its second, as [`FramebufferInfo::to_bytes`] lays it out.
+        /// Fails with [`Error::BadHandle`], with [`Error::WrongType`] for any
+        /// other object, memory objects of RAM included,
+        /// [`Error::AccessDenied`] or [`Error::BadAddress`].
+        FramebufferInfo = 24,
     }
 
     /// The syscall's number.
@@ -348,7 +370,7 @@ numbered! {
         OutOfRange = 11,
         /// The object's other mappings forbid this one, since no object is
         /// mapped writable and executable at once, or another object holds a
-        /// port or IRQ asked for.
+        /// port, an IRQ or the framebuffer, asked for.
         Conflict = 12,
         /// A handle names an object of another type than the syscall takes.
         WrongType = 13,
@@ -381,6 +403,81 @@ numbered! {
     /// The error with `code`, or `None` if no error has it.
     pub const fn from_code;
 }
+/// The byte order of a framebuffer pixel, whose fourth byte is unused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    /// Red, green, blue.
+    Rgb,
+    /// Blue, green, red.
+    Bgr,
+}
+
+/// What a framebuffer object holds: rows of 4-byte pixels, from the first
+/// whole one in the object on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FramebufferInfo {
+    /// Visible pixels per row.
+    pub width: u32,
+    /// Rows.
+    pub height: u32,
+    /// Pixels from the start of one row to the start of the next.
+    pub stride: u32,
+    /// Where the first row starts in the object, in bytes.
+    pub offset: u32,
+    /// The object's size in bytes.
+    pub len: u32,
+    /// The order of the color bytes in each pixel.
+    pub format: PixelFormat,
+}
+
+impl FramebufferInfo {
+    /// The bytes [`Syscall::FramebufferInfo`] writes: the fields in order,
+    /// each a little-endian `u32`, with 0 for [`PixelFormat::Rgb`] and 1 for
+    /// [`PixelFormat::Bgr`].
+    pub fn to_bytes(self) -> [u8; 24] {
+        let format = match self.format {
+            PixelFormat::Rgb => 0,
+            PixelFormat::Bgr => 1,
+        };
+        let words = [
+            self.width,
+            self.height,
+            self.stride,
+            self.offset,
+            self.len,
+            format,
+        ];
+        let mut bytes = [0; 24];
+        for (to, word) in bytes.as_chunks_mut().0.iter_mut().zip(words) {
+            *to = word.to_le_bytes();
+        }
+        bytes
+    }
+
+    /// The info whose [`FramebufferInfo::to_bytes`] is `bytes`, or `None`
+    /// if no format has the number they give.
+    pub fn from_bytes(bytes: &[u8; 24]) -> Option<FramebufferInfo> {
+        let mut words = [0; 6];
+        for (word, from) in words.iter_mut().zip(bytes.as_chunks().0) {
+            *word = u32::from_le_bytes(*from);
+        }
+        let [width, height, stride, offset, len, format] = words;
+        let format = match format {
+            0 => PixelFormat::Rgb,
+            1 => PixelFormat::Bgr,
+            _ => return None,
+        };
+        Some(FramebufferInfo {
+            width,
+            height,
+            stride,
+            offset,
+            len,
+            format,
+        })
+    }
+}
+
 /// What a handle lets its process do with its object. Rights can be
 /// removed from a handle and never added.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -519,6 +616,26 @@ mod tests {
                 assert_eq!(syscall.number(), number, "{syscall:?}");
             }
         }
+    }
+
+    #[test]
+    fn framebuffer_info_survives_its_bytes() {
+        let mut info = FramebufferInfo {
+            width: 1,
+            height: 2,
+            stride: 3,
+            offset: 4,
+            len: 0x0102_0304,
+            format: PixelFormat::Bgr,
+        };
+        let mut bytes = info.to_bytes();
+        assert_eq!(bytes[..8], [1, 0, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(bytes[16..], [4, 3, 2, 1, 1, 0, 0, 0]);
+        assert_eq!(FramebufferInfo::from_bytes(&bytes), Some(info));
+        info.format = PixelFormat::Rgb;
+        assert_eq!(FramebufferInfo::from_bytes(&info.to_bytes()), Some(info));
+        bytes[20] = 2;
+        assert_eq!(FramebufferInfo::from_bytes(&bytes), None);
     }
 
     #[test]

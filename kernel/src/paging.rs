@@ -422,7 +422,7 @@ mod tests {
         protection: Protection,
     ) -> u64 {
         let mapping = mapping(object, protection);
-        let (phys, pages) = (mapping[0].start(), mapping.len());
+        let (phys, pages) = (mapping.frames()[0].start(), object.pages());
         if let Err(e) = space.map(addr, mapping, 0, pages, protection, &mut frames::alloc) {
             panic!("mapping {addr:#x} failed: {:?}", e.kind);
         }
@@ -433,7 +433,10 @@ mod tests {
     /// each mapping it still had, in order of address.
     fn destroy(space: AddressSpace) -> Vec<u64> {
         let mut mapped = Vec::new();
-        space.destroy(&mut |m| mapped.push(m[0].start()), &mut frames::free);
+        space.destroy(
+            &mut |m| mapped.push(m.frames()[0].start()),
+            &mut frames::free,
+        );
         mapped
     }
 
@@ -466,7 +469,7 @@ mod tests {
             let Some(mapping) = space.unmap(page) else {
                 panic!("{page:#x} wasn't mapped");
             };
-            assert_eq!(mapping[0].start(), phys);
+            assert_eq!(mapping.frames()[0].start(), phys);
             assert_eq!(space.translate(page), None);
             assert!(space.unmap(page).is_none(), "{page:#x} unmapped twice");
         }
@@ -479,6 +482,7 @@ mod tests {
         let space = space();
         let object = Arc::new(object(4));
         let frames: Vec<u64> = mapping(&object, Protection::ReadOnly)
+            .frames()
             .iter()
             .map(Frame::start)
             .collect();

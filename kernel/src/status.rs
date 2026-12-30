@@ -54,6 +54,12 @@ pub fn init(fb: Framebuffer<Pixels>) -> usize {
     rows + 1
 }
 
+/// The rows the build line and the cells take.
+#[cfg(all(test, target_arch = "x86_64"))]
+pub fn top() -> usize {
+    ROWS.load(Ordering::Relaxed) + 1
+}
+
 /// Draws `build` on `fb`'s first row, cut short at the screen's edge. The
 /// logger calls this after each console it attaches clears the screen.
 pub fn draw_build(fb: &Framebuffer<Pixels>, build: &dyn fmt::Display) {

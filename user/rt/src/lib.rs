@@ -27,7 +27,7 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 
-pub use thisos_abi::{Error, Rights, Signals};
+pub use thisos_abi::{Error, FramebufferInfo, PixelFormat, Rights, Signals};
 pub use thisos_abi::{MAX_MESSAGE_BYTES, MAX_MESSAGE_HANDLES, MAX_WAIT_ITEMS, USER_SPACE_END};
 use thisos_abi::{MAX_WRITE, Syscall};
 
@@ -430,6 +430,33 @@ impl Handle<Memory> {
         };
         result(code, 0).map(|_| ())
     }
+
+    /// What a framebuffer object holds. Needs [`Rights::READ`]. Fails with
+    /// [`Error::WrongType`] for any other memory object.
+    pub fn framebuffer_info(&self) -> Result<FramebufferInfo, Error> {
+        let mut bytes = [0; 24];
+        // SAFETY: By `Syscall::FramebufferInfo`'s docs, framebuffer-info
+        // writes a FramebufferInfo's 24 bytes at bytes.as_mut_ptr(), which
+        // bytes holds, and reads no user memory.
+        let (code, _) = unsafe {
+            arch::syscall_writes(
+                Syscall::FramebufferInfo.number(),
+                [
+                    u64::from(self.value),
+                    address(bytes.as_mut_ptr()),
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+        };
+        result(code, 0)?;
+        let Some(info) = FramebufferInfo::from_bytes(&bytes) else {
+            panic!("the kernel gave the framebuffer an unknown format: {bytes:?}");
+        };
+        Ok(info)
+    }
 }
 
 impl Handle<Resource> {
@@ -469,6 +496,22 @@ impl Handle<Resource> {
                 u64::from(irq),
                 u64::from(rights.bits()),
             ],
+        )?;
+        Ok(Handle::from_kernel(value))
+    }
+
+    /// Cuts the framebuffer below the kernel's log, cleared to black, with
+    /// `rights`, which must be ones this handle has. Needs
+    /// [`Rights::WRITE`]. [`Mapping`] maps it, and
+    /// [`Handle::framebuffer_info`] says what it holds. The log keeps to its
+    /// rows above until the last handle to the object and its last mapping
+    /// go. Fails with [`Error::AccessDenied`] without [`Rights::WRITE`] or
+    /// when there is no framebuffer to grant, or [`Error::Conflict`] while
+    /// another object holds it.
+    pub fn framebuffer(&self, rights: Rights) -> Result<Handle<Memory>, Error> {
+        let value = syscall(
+            Syscall::FramebufferCreate,
+            [u64::from(self.value), u64::from(rights.bits())],
         )?;
         Ok(Handle::from_kernel(value))
     }

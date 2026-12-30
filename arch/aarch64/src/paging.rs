@@ -6,13 +6,15 @@
 //! `TCR_EL1.HA` and HD stay off, but it would if they were ever turned on.
 
 use core::marker::PhantomData;
-use core::ops::{Deref, Range};
+use core::ops::Range;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use aarch64_cpu::registers::{ID_AA64MMFR1_EL1, TCR_EL1};
 use thisos_frames::Frame;
-use thisos_hal::{MapError, MapErrorKind, Protection, Translation};
+use thisos_hal::{
+    FramebufferPages as _, MapError, MapErrorKind, Mappable, Pages, Protection, Translation,
+};
 use thisos_locks::{Lock, Rank};
 use thisos_regions::{InsertError, Regions};
 
@@ -896,8 +898,24 @@ fn kernel_space(space: u64) -> Range<u64> {
     start + heap::SIZE + STACKS_SIZE..start + entry_size(0)
 }
 
+/// Pages of the framebuffer for user code to map, of which there are none:
+/// `Platform::framebuffer_pages` grants none here yet.
+#[derive(Debug)]
+pub enum FramebufferPages {}
+
+impl thisos_hal::FramebufferPages for FramebufferPages {
+    fn start(&self) -> usize {
+        match *self {}
+    }
+
+    fn count(&self) -> usize {
+        match *self {}
+    }
+}
+
 impl thisos_hal::PageTables for KernelPageTables {
-    type AddressSpace<O: Deref<Target = [Frame]> + Send + Sync> = UserSpace<O>;
+    type FramebufferPages = FramebufferPages;
+    type AddressSpace<O: Mappable<FramebufferPages> + Send + Sync> = UserSpace<O>;
     type Stack = Stack;
 
     fn kernel_space(&self) -> Range<u64> {
@@ -1030,7 +1048,7 @@ impl thisos_hal::PageTables for KernelPageTables {
         (0..512).any(|i| ttbr0.entry(ttbr0.level_0, i).load() & VALID != 0)
     }
 
-    fn new_space<O: Deref<Target = [Frame]> + Send + Sync>(
+    fn new_space<O: Mappable<FramebufferPages> + Send + Sync>(
         &self,
         alloc: &mut dyn FnMut() -> Option<Frame>,
     ) -> Option<UserSpace<O>> {
@@ -1070,7 +1088,7 @@ impl<O> UserSpace<O> {
     }
 }
 
-impl<O: Deref<Target = [Frame]> + Send + Sync> thisos_hal::AddressSpace<O> for UserSpace<O> {
+impl<O: Mappable<FramebufferPages> + Send + Sync> thisos_hal::AddressSpace<O> for UserSpace<O> {
     fn user_space(&self) -> Range<u64> {
         USER_SPACE
     }
@@ -1096,9 +1114,11 @@ impl<O: Deref<Target = [Frame]> + Send + Sync> thisos_hal::AddressSpace<O> for U
             .and_then(|pages| pages.checked_mul(4096))
             .and_then(|len| addr.checked_add(len))
             .filter(|&end| end <= USER_SPACE.end);
-        let in_object = first
-            .checked_add(pages)
-            .is_some_and(|last| last <= object.len());
+        let len = match object.pages() {
+            Pages::Ram(frames) => frames.len(),
+            Pages::Framebuffer(pages) => pages.count(),
+        };
+        let in_object = first.checked_add(pages).is_some_and(|last| last <= len);
         let Some(end) = end.filter(|_| pages > 0 && in_object) else {
             return fail(MapErrorKind::OutOfRange, object);
         };
@@ -1122,7 +1142,11 @@ impl<O: Deref<Target = [Frame]> + Send + Sync> thisos_hal::AddressSpace<O> for U
         if protection == Protection::ReadExecute {
             // Before the pages are mapped, since another thread of the
             // process may run them as soon as they are.
-            for frame in &object[first..first + pages] {
+            let frames = match object.pages() {
+                Pages::Ram(frames) => &frames[first..first + pages],
+                Pages::Framebuffer(pages) => match *pages {},
+            };
+            for frame in frames {
                 let start = self.tables.phys_offset + frame.start();
                 // SAFETY: The frame is RAM, which the physical-memory
                 // mapping maps.
@@ -1131,7 +1155,11 @@ impl<O: Deref<Target = [Frame]> + Send + Sync> thisos_hal::AddressSpace<O> for U
             cpu::invalidate_icache();
         }
         let mut done = addr;
-        let mapped = object[first..first + pages].iter().try_for_each(|frame| {
+        let frames = match object.pages() {
+            Pages::Ram(frames) => &frames[first..first + pages],
+            Pages::Framebuffer(pages) => match *pages {},
+        };
+        let mapped = frames.iter().try_for_each(|frame| {
             // SAFETY: The mapping now holds the object, which holds the
             // frame, until unmap or destroy clears the page. The kernel
             // never reaches user pages but through user copies.
@@ -1512,6 +1540,7 @@ unsafe fn clean(range: Range<u64>) {
 
 #[cfg(test)]
 mod tests {
+    use core::ops::Deref;
     use std::sync::Arc;
     use std::vec::Vec;
     use std::{hint, thread, vec};
@@ -1784,6 +1813,12 @@ mod tests {
 
         fn deref(&self) -> &[Frame] {
             &self.0
+        }
+    }
+
+    impl Mappable<FramebufferPages> for Object {
+        fn pages(&self) -> Pages<'_, FramebufferPages> {
+            Pages::Ram(&self.0)
         }
     }
 

@@ -178,6 +178,20 @@ impl<M: Pixels> Console<M> {
         });
     }
 
+    /// How many rows the console draws now, 0 without a screen.
+    pub fn rows(&self) -> usize {
+        self.screen.as_ref().map_or(0, |screen| screen.rows)
+    }
+
+    /// The first line of pixels under the console's first `rows` rows, or
+    /// `None` when it has no more rows than that with the whole screen.
+    pub fn line_below(&self, rows: usize) -> Option<usize> {
+        self.screen
+            .as_ref()
+            .filter(|screen| rows < screen.max_rows)
+            .map(|screen| (screen.top + rows) * screen.font.height)
+    }
+
     /// Leaves the console only its first `rows` rows, with the newest text
     /// in them. The pixels below stay as they are, for the caller to clear
     /// with [`Console::clear_below`]. Does nothing without a screen. Panics
@@ -664,6 +678,16 @@ mod tests {
         let mut fresh = sized_console(64, PixelFormat::Bgr);
         write!(fresh, "de\nf").unwrap();
         assert_eq!(pixels(&shrunk), pixels(&fresh));
+    }
+
+    #[test]
+    fn a_line_is_below_the_rows_only_while_others_follow() {
+        let mut console = sized_console(64 + 5, PixelFormat::Bgr);
+        assert_eq!((console.rows(), console.line_below(2)), (4, Some(32)));
+        console.shrink(2);
+        assert_eq!((console.rows(), console.line_below(2)), (2, Some(32)));
+        assert_eq!(console.line_below(4), None);
+        assert_eq!(Console::<Memory>::new().line_below(0), None);
     }
 
     #[test]

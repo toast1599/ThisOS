@@ -1,6 +1,7 @@
-//! Checks the process-building, memory-copy, send, receive, wait, port and
-//! interrupt syscalls and `Mapping` from Rust, what they do and how they
-//! fail, and that the loader refuses a file past the ramdisk's end. A
+//! Checks the process-building, memory-copy, send, receive, wait, port,
+//! interrupt and framebuffer syscalls and `Mapping` from Rust, what they do
+//! and how they fail, and that the loader refuses a file past the ramdisk's
+//! end. A
 //! kernel test runs it as the kernel runs init, and a check that fails
 //! panics, which exits with status 101 after logging where. A normal boot
 //! never runs it.
@@ -62,6 +63,7 @@ fn main(Start { handles, .. }: Start) -> u64 {
     let root = root.cast();
     port_ranges(&root);
     interrupts(&root);
+    the_framebuffer(&root);
     0
 }
 
@@ -534,4 +536,69 @@ fn interrupts(root: &Handle<Resource>) {
     );
     drop(write_only);
     ok(root.interrupt(COM2_IRQ, rights));
+}
+
+#[cfg(target_arch = "aarch64")]
+fn the_framebuffer(root: &Handle<Resource>) {
+    let cut = root.framebuffer(Rights::READ).map(|_| ());
+    assert_eq!(cut, Err(Error::AccessDenied), "the framebuffer on aarch64");
+}
+
+#[cfg(target_arch = "x86_64")]
+fn the_framebuffer(root: &Handle<Resource>) {
+    let rights = Rights::READ | Rights::WRITE | Rights::DUPLICATE;
+    let cut = |rights| root.framebuffer(rights).map(|_| ());
+    assert_eq!(cut(rights | Rights::EXECUTE), Err(Error::BadRights));
+    let read_root = ok(root.duplicate(Rights::READ));
+    let refused = read_root.framebuffer(Rights::READ).map(|_| ());
+    assert_eq!(refused, Err(Error::AccessDenied), "from a read-only root");
+    let wrong: Handle<Resource> = memory(4096).into_unknown().cast();
+    let refused = wrong.framebuffer(Rights::READ).map(|_| ());
+    assert_eq!(refused, Err(Error::WrongType), "from a memory object");
+    let ram = memory(4096);
+    assert_eq!(ram.framebuffer_info(), Err(Error::WrongType), "RAM's info");
+
+    let screen = ok(root.framebuffer(rights));
+    assert_eq!(cut(rights), Err(Error::Conflict), "a second cut");
+    let info = ok(screen.framebuffer_info());
+    let size = |value| ok(usize::try_from(value).map_err(|_| Error::OutOfRange));
+    let (width, height) = (size(info.width), size(info.height));
+    let (line, offset, len) = (4 * size(info.stride), size(info.offset), size(info.len));
+    assert!(width > 0 && height > 0 && 4 * width <= line, "{info:?}");
+    assert!(offset < line && offset + height * line <= len, "{info:?}");
+    let write_only = ok(screen.duplicate(Rights::WRITE));
+    assert_eq!(write_only.framebuffer_info(), Err(Error::AccessDenied));
+    assert_eq!(screen.read(0, &mut [0]), Err(Error::WrongType), "a copy");
+    assert_eq!(screen.write(0, &[0]), Err(Error::WrongType), "a copy in");
+    let process = ok(Handle::<Process>::create());
+    let executable = process.map_into(&screen, 0, 4096, CODE, Rights::READ | Rights::EXECUTE);
+    assert_eq!(executable, Err(Error::AccessDenied), "executable pixels");
+    let past = Mapping::<ReadOnly>::new(&screen, len, 4096).err();
+    assert_eq!(past, Some(Error::OutOfRange), "past the last page");
+
+    let pixels = ok(Mapping::<ReadWrite>::new(&screen, 0, len));
+    let corners = [
+        offset,
+        offset + 4 * (width - 1),
+        offset + (height - 1) * line,
+        offset + (height - 1) * line + 4 * (width - 1),
+    ];
+    for (at, color) in corners
+        .into_iter()
+        .zip([0x00ff_0000, 0xff00, 0xff, 0x00ff_ffff])
+    {
+        assert_eq!(pixels.read_u32(at), 0, "the pixel at {at} isn't cleared");
+        pixels.write_u32(at, color);
+        assert_eq!(pixels.read_u32(at), color, "the pixel at {at}");
+    }
+    drop((screen, write_only));
+    assert_eq!(
+        cut(rights),
+        Err(Error::Conflict),
+        "a cut while it is mapped"
+    );
+    drop(pixels);
+    let again = ok(root.framebuffer(rights));
+    let pixels = ok(Mapping::<ReadOnly>::new(&again, 0, len));
+    assert_eq!(pixels.read_u32(corners[3]), 0, "the last picture shows");
 }

@@ -15,6 +15,7 @@ extern crate alloc;
 
 mod channel;
 mod cpu;
+mod framebuffer;
 mod frames;
 mod heap;
 mod interrupt;

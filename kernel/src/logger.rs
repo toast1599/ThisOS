@@ -9,13 +9,14 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
-use thisos_abi::{Error, MAX_WRITE};
+use thisos_abi::{Error, MAX_WRITE, PixelFormat};
 use thisos_console::{Color, Console};
 use thisos_hal::{Cpu, Framebuffer, Platform};
 use thisos_locks::Rank;
 use thisos_logring::{HEADER, Line, Piece, Ring};
 
 use crate::Lock;
+use crate::framebuffer::{self, LOG_ROWS, Screen};
 use crate::user::Big;
 use crate::{Arch, cpu, status, thread};
 
@@ -103,13 +104,15 @@ fn with_sinks<R>(f: impl FnOnce(&mut Sinks) -> R) -> R {
 /// may still release the lock, so once a report has used the panic sinks, every
 /// later one uses them too. Its locks stay off the held list, so the report
 /// never panics over a full one, and the panic sinks' is a plain spin lock,
-/// since only this takes it.
+/// since only this takes it. Either way the console has the whole screen,
+/// user code's part included.
 fn report_sinks<R>(f: impl FnOnce(&mut Sinks) -> R) -> Option<R> {
     Arch::without_interrupts(|| {
         if READY.load(Ordering::Acquire)
             && !PANIC_SINKS_READY.load(Ordering::Relaxed)
             && let Some(mut sinks) = LOGGER.sinks.try_lock_unlisted()
         {
+            while sinks.console.grow() {}
             return Some(f(&mut sinks));
         }
         let mut sinks = PANIC_SINKS.try_lock()?;
@@ -157,8 +160,48 @@ pub fn start() {
     thread::spawn(drain);
 }
 
+/// Wakes the drainer.
+pub fn wake() {
+    thread::unpark(DRAINER.load(Ordering::Relaxed));
+}
+
+/// The screen the log draws on, or `None` when there is none, or none of it
+/// is below the log's [`LOG_ROWS`].
+pub fn screen() -> Option<Screen> {
+    with_sinks(|Sinks { console, .. }| {
+        let line = console.line_below(LOG_ROWS)?;
+        let fb = console.framebuffer()?;
+        Some(Screen {
+            width: fb.width,
+            height: fb.height,
+            stride: fb.stride,
+            format: match fb.format {
+                thisos_hal::PixelFormat::Rgb => PixelFormat::Rgb,
+                thisos_hal::PixelFormat::Bgr => PixelFormat::Bgr,
+            },
+            line,
+        })
+    })
+}
+
+/// Keeps the log to its [`LOG_ROWS`], once [`framebuffer::held`] and after
+/// [`screen`] found a screen with more.
+pub fn shrink() {
+    with_sinks(|sinks| sinks.console.shrink(LOG_ROWS));
+}
+
+/// Clears the screen below the log, a row at a time with interrupts on and
+/// the sinks free in between.
+pub fn clear_below() {
+    let mut below = 0;
+    while with_sinks(|sinks| sinks.console.clear_below(below)) {
+        below += 1;
+    }
+}
+
 /// What the drainer runs: it draws the ring's records to the sinks a
-/// piece at a time, and parks while the ring is empty.
+/// piece at a time, takes back the screen a row at a time once user code
+/// gives it up, and parks when there is neither to do.
 fn drain() {
     DRAINER.store(thread::id(), Ordering::Relaxed);
     DRAINING.store(true, Ordering::Release);
@@ -171,7 +214,7 @@ fn drain() {
         // A piece at a time with interrupts off, which bounds how long
         // they stay off, and leaves the sinks free for a panic on another
         // thread between pieces.
-        let (drew, room) = Arch::without_interrupts(|| {
+        let (busy, room) = Arch::without_interrupts(|| {
             let (dropped, piece, room) = {
                 let mut ring = RING.lock();
                 let dropped = ring.take_dropped();
@@ -183,13 +226,14 @@ fn drain() {
             if let Some(piece) = &piece {
                 write_piece(&mut sinks, piece);
             }
-            (piece.is_some(), room)
+            let grew = !framebuffer::held() && sinks.console.grow();
+            (piece.is_some() || grew, room)
         });
         // Also before a park, since the ring may have had room made
         // without a piece drawn: a panic's flush, or a test emptying it.
         // Then the ring is empty, which every waiting write fits.
         wake_fitting(room);
-        if !drew {
+        if !busy {
             thread::park();
         }
     }
@@ -478,6 +522,23 @@ pub(crate) mod tests {
     use super::{DRAINER, LINE, RING, USER, WAITERS, tag, wake_fitting, with_sinks};
     use crate::testing::{ExpectPanic, spin_until};
     use crate::{Arch, cpu, thread};
+
+    /// The rows the log's console draws now.
+    pub fn rows() -> usize {
+        with_sinks(|sinks| sinks.console.rows())
+    }
+
+    /// The rows it draws with the whole screen: all but the build line's and
+    /// the status cells'.
+    #[cfg(target_arch = "x86_64")]
+    pub fn max_rows() -> usize {
+        with_sinks(|sinks| {
+            let Some(fb) = sinks.console.framebuffer() else {
+                panic!("the log has no screen");
+            };
+            thisos_console::grid(fb).1 - crate::status::top()
+        })
+    }
 
     /// Whether the drainer leaves the ring alone.
     pub(super) static PAUSED: AtomicBool = AtomicBool::new(false);

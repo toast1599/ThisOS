@@ -1,7 +1,7 @@
 # 0008. Every user page belongs to a memory object, fixed in size and W^X across its mappings
 
 - **Status:** Accepted
-- **Date:** 2026-11-17
+- **Date:** 2026-11-17, updated 2026-12-31
 
 ## Context
 
@@ -25,4 +25,5 @@ Milestone 4 gives processes shared memory, and with it the kernel's model of use
 - A program that wants more memory makes and maps another object. `thisos-rt`'s heap grows that way, and a growable object would need a new record.
 - Programs manage their own address-space layout. Address-space randomization, if it comes, is user space's job or a new record.
 - Code can't be written while any mapping of its object is executable, so a JIT compiler writes into an object, unmaps it and maps it executable, and nothing patches code in place.
+- One object's pages aren't frames: the framebuffer's, which [0016](0016-framebuffer-object.md) adds.
 - design.md's Memory objects section has the syscalls, their errors and how the kernel holds mappings.

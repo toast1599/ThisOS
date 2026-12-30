@@ -19,6 +19,7 @@ use thisos_locks::Rank;
 
 use crate::Lock;
 use crate::channel::{self, ENDPOINT_RIGHTS, Endpoint};
+use crate::framebuffer::Lower;
 use crate::interrupt::Interrupt;
 use crate::memory::{Mapping, MemoryObject};
 use crate::paging::Space;
@@ -425,6 +426,8 @@ fn syscall(number: u64, args: [u64; 6], big: &mut Big) -> Result<u64, Failure> {
         Syscall::PortRead => port_read(args[0], args[1], args[2]),
         Syscall::PortWrite => port_write(args[0], args[1], args[2], args[3]),
         Syscall::InterruptCreate => interrupt_create(args[0], args[1], args[2]),
+        Syscall::FramebufferCreate => framebuffer_create(args[0], args[1], big),
+        Syscall::FramebufferInfo => framebuffer_info(args[0], args[1]),
         Syscall::InterruptAck => interrupt(args[0], Rights::WRITE).map(|interrupt| {
             interrupt.ack();
             0
@@ -731,6 +734,30 @@ fn port_write(width_arg: u64, handle_arg: u64, offset: u64, value: u64) -> Resul
     range
         .write(offset, resource::width(width_arg)?, value)
         .map(|()| 0)
+}
+
+/// Cuts the framebuffer below the log from the root resource `root_arg`
+/// names, with the rights in `rights_arg`, as the framebuffer-create
+/// syscall does, and returns a handle to its memory object.
+fn framebuffer_create(root_arg: u64, rights_arg: u64, big: &mut Big) -> Result<u64, Error> {
+    let wanted = cut_rights(root_arg, rights_arg)?;
+    let object = MemoryObject::framebuffer(Lower::cut(big)?);
+    let object = Arc::try_new(object).map_err(|_| Error::NoMemory)?;
+    process()
+        .insert(Object::Memory(object), wanted)
+        .map(u64::from)
+}
+
+/// Writes what the framebuffer object `handle_arg` names holds to `addr`,
+/// as the framebuffer-info syscall does.
+fn framebuffer_info(handle_arg: u64, addr: u64) -> Result<u64, Error> {
+    let (object, _, _) = memory(handle_arg, Rights::READ, 0, 0)?;
+    let lower = object.lower().ok_or(Error::WrongType)?;
+    if copy_to_user(&space(), addr, &lower.info.to_bytes()) {
+        Ok(0)
+    } else {
+        Err(Error::BadAddress)
+    }
 }
 
 /// Cuts an interrupt object for ISA IRQ `irq` from the root resource

@@ -262,6 +262,10 @@ impl Platform for Aarch64 {
         boot::STATUS_FRAMEBUFFER.lock().take()
     }
 
+    fn framebuffer_pages(_from: usize) -> Option<paging::FramebufferPages> {
+        None
+    }
+
     fn heap_stats() -> HeapStats {
         heap::stats()
     }

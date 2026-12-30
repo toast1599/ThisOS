@@ -58,7 +58,7 @@ use x86_64::registers::rflags::{self, RFlags};
 #[doc(hidden)]
 pub use bootloader_api as __bootloader_api;
 pub use context::Context;
-pub use framebuffer::FramebufferPixels;
+pub use framebuffer::{FramebufferPages, FramebufferPixels};
 pub use memory::MemoryMap;
 pub use paging::KernelPageTables;
 pub use smp::hold_first_ap;
@@ -332,6 +332,10 @@ impl Platform for X86_64 {
         STATUS_FRAMEBUFFER.lock().take()
     }
 
+    fn framebuffer_pages(from: usize) -> Option<FramebufferPages> {
+        framebuffer::pages(from)
+    }
+
     fn panic_serial() -> Option<Com1> {
         static TAKEN: AtomicBool = AtomicBool::new(false);
         if TAKEN.swap(true, Ordering::Relaxed) {
@@ -475,7 +479,10 @@ pub unsafe fn boot_info(
             // anything else, so nothing else uses the page tables, and
             // the loader sets PWT on none of its pages, so none selects
             // PAT entry 1.
-            unsafe { pat::write_combine(range, offset) }
+            let write_combining = unsafe { pat::write_combine(range.clone(), offset) };
+            // SAFETY: As above, and nothing changes the mapping after this.
+            unsafe { framebuffer::record(range, offset) };
+            write_combining
         }
         _ => false,
     };
