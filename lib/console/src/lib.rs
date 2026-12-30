@@ -4,7 +4,7 @@
 //! the framebuffer uncached, where every store is a bus transaction, so it
 //! also writes two pixels per store where it can. The console can leave
 //! rows at the top of the screen to others, who draw there with
-//! [`draw_char`] on the same grid.
+//! [`draw_char`] on the same grid, and give up its lower rows for a while.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -110,7 +110,10 @@ struct Screen<M> {
     /// The screen rows above the console's first.
     top: usize,
     cols: usize,
+    /// The rows the console draws now, at most `max_rows`.
     rows: usize,
+    /// The rows it draws when it has the whole screen below `top`.
+    max_rows: usize,
     /// Rows whose pixels may not match the grid, because large text written
     /// since the last scroll covers them or lies on both sides of them.
     stale: Range<usize>,
@@ -170,8 +173,54 @@ impl<M: Pixels> Console<M> {
             top,
             cols,
             rows,
+            max_rows: rows,
             stale: 0..0,
         });
+    }
+
+    /// Leaves the console only its first `rows` rows, with the newest text
+    /// in them. The pixels below stay as they are, for the caller to clear
+    /// with [`Console::clear_below`]. Does nothing without a screen. Panics
+    /// if `rows` is 0 or more than the console has.
+    pub fn shrink(&mut self, rows: usize) {
+        let Some(screen) = &self.screen else {
+            return;
+        };
+        assert!(
+            (1..=screen.rows).contains(&rows),
+            "a console of {} rows can't shrink to {rows}",
+            screen.rows
+        );
+        let lost = (self.row + 1).saturating_sub(rows);
+        self.scroll(lost, rows);
+        self.row -= lost;
+        if let Some(screen) = &mut self.screen {
+            screen.rows = rows;
+        }
+    }
+
+    /// Clears the row `below` rows under the console's last to black, whole
+    /// lines of pixels, and with the screen's last row the lines under it.
+    /// Returns `false`, clearing nothing, past that row. One row a call, so
+    /// that a caller can let interrupts in between.
+    pub fn clear_below(&self, below: usize) -> bool {
+        self.screen
+            .as_ref()
+            .is_some_and(|screen| screen.clear(screen.rows + below))
+    }
+
+    /// Takes back the row under the console's last, cleared to black, after
+    /// a [`Console::shrink`]. The text stays where it is. Returns `false`
+    /// once the console has the whole screen again.
+    pub fn grow(&mut self) -> bool {
+        let Some(screen) = &mut self.screen else {
+            return false;
+        };
+        let grew = screen.clear(screen.rows);
+        if grew {
+            screen.rows += 1;
+        }
+        grew
     }
 
     /// Sets the color of the text written from now on.
@@ -251,15 +300,24 @@ impl<M: Pixels> Console<M> {
             self.row += 1;
             return;
         }
-        // Each screen row gets the row below it, and the last row goes
-        // blank. Only cells that differ from what the row shows need
-        // drawing, except on stale rows, which need every cell.
-        for row in 0..screen.rows {
+        let rows = screen.rows;
+        self.scroll(1, rows);
+    }
+
+    /// Moves the text up by `by` rows, and draws the console's first `rows`
+    /// rows as they are then. The rows it empties at the bottom go blank.
+    fn scroll(&mut self, by: usize, rows: usize) {
+        let Some(screen) = &mut self.screen else {
+            return;
+        };
+        // Only cells that differ from what the row shows need drawing,
+        // except on stale rows, which need every cell.
+        for row in 0..rows {
             let stale = screen.stale.contains(&row);
             for col in 0..screen.cols {
                 let shown = self.cells[row * MAX_COLS + col];
-                let next = if row + 1 < screen.rows {
-                    self.cells[(row + 1) * MAX_COLS + col]
+                let next = if row + by < screen.rows {
+                    self.cells[(row + by) * MAX_COLS + col]
                 } else {
                     BLANK
                 };
@@ -269,9 +327,9 @@ impl<M: Pixels> Console<M> {
             }
         }
         screen.stale = 0..0;
-        let last = (screen.rows - 1) * MAX_COLS;
-        self.cells.copy_within(MAX_COLS..last + MAX_COLS, 0);
-        self.cells[last..last + MAX_COLS].fill(BLANK);
+        let end = screen.rows * MAX_COLS;
+        self.cells.copy_within(by * MAX_COLS..end, 0);
+        self.cells[end - by * MAX_COLS..end].fill(BLANK);
     }
 }
 
@@ -297,6 +355,24 @@ impl<M: Pixels> fmt::Write for Console<M> {
 impl<M: Pixels> Screen<M> {
     fn draw(&self, col: usize, row: usize, cell: Cell) {
         draw_cell(&self.fb, self.font, col, self.top + row, cell);
+    }
+
+    /// Clears the pixel lines of the console's row `row` to black, and those
+    /// under the last row with it. Returns `false`, clearing nothing, for a
+    /// row past the last.
+    fn clear(&self, row: usize) -> bool {
+        if row >= self.max_rows {
+            return false;
+        }
+        let line = self.font.height * self.fb.stride;
+        let start = (self.top + row) * line;
+        let end = if row + 1 == self.max_rows {
+            self.fb.pixels.len()
+        } else {
+            start + line
+        };
+        write_pixels(&self.fb.pixels, start..end, iter::repeat(0));
+        true
     }
 
     /// Draws `byte` `factor` times its size, from the cell at `col`, `row`.
@@ -572,6 +648,52 @@ mod tests {
         let mut fresh = sized_console(48, PixelFormat::Bgr);
         write!(fresh, "S\nb\nc").unwrap();
         assert_eq!(pixels(&below), pixels(&fresh));
+    }
+
+    #[test]
+    fn shrinking_keeps_the_newest_rows() {
+        let mut shrunk = sized_console(64, PixelFormat::Bgr);
+        write!(shrunk, "a\nb\nc\nd").unwrap();
+        shrunk.shrink(2);
+        assert_eq!(text(&shrunk, 0), "c");
+        assert_eq!(text(&shrunk, 1), "d");
+        assert!(shrunk.clear_below(0) && shrunk.clear_below(1));
+        assert!(!shrunk.clear_below(2), "cleared below the screen");
+        write!(shrunk, "e\nf").unwrap();
+
+        let mut fresh = sized_console(64, PixelFormat::Bgr);
+        write!(fresh, "de\nf").unwrap();
+        assert_eq!(pixels(&shrunk), pixels(&fresh));
+    }
+
+    #[test]
+    fn shrinking_leaves_text_that_fits_where_it_is() {
+        let mut shrunk = sized_console(64, PixelFormat::Bgr);
+        write!(shrunk, "a").unwrap();
+        shrunk.shrink(2);
+        write!(shrunk, "b\nc").unwrap();
+        assert_eq!(text(&shrunk, 0), "ab");
+        assert_eq!(text(&shrunk, 1), "c");
+    }
+
+    // The 5 lines under the last row aren't a whole row, and are cleared
+    // with it.
+    #[test]
+    fn growing_clears_what_others_drew_and_keeps_the_text() {
+        let mut grown = sized_console(64 + 5, PixelFormat::Bgr);
+        write!(grown, "a\nb\nc").unwrap();
+        grown.shrink(2);
+        let fb = grown.framebuffer().unwrap();
+        for index in 32 * WIDTH..fb.pixels.len() {
+            fb.pixels.store(index, UNCLEARED);
+        }
+        assert!(grown.grow() && grown.grow());
+        assert!(!grown.grow(), "grew past the screen");
+        write!(grown, "\nd\ne").unwrap();
+
+        let mut fresh = sized_console(64 + 5, PixelFormat::Bgr);
+        write!(fresh, "b\nc\nd\ne").unwrap();
+        assert_eq!(pixels(&grown), pixels(&fresh));
     }
 
     #[test]
